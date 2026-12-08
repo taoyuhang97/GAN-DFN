@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""砂砾岩车页1导眼：矿区分尺度OBN波形+变面积剖面。
+"""砂砾岩成像井：矿区分尺度OBN波形+变面积剖面。
 
 生成5套组合，每套XZ/YZ两图：
   1. large         原始断层 + 大尺度DFN
@@ -195,6 +195,16 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--max-traces", type=int)
     p.add_argument("--layer-output-dir", type=Path)
     p.add_argument("--imaging-log-csv", type=Path, action="append")
+    p.add_argument("--well-name")
+    p.add_argument("--dfn-half-width-m", type=float)
+    p.add_argument("--local-override-intersections-csv", type=Path)
+    p.add_argument("--intersection-output-csv", type=Path)
+    p.add_argument("--reuse-dfn-intersections-csv", type=Path)
+    p.add_argument("--imaging-density-keep-ratio", type=float)
+    p.add_argument("--imaging-density-half-width-m", type=float, default=200.0)
+    p.add_argument("--rectangle-density-keep-ratio", type=float)
+    p.add_argument("--rectangle-density-bounds-json", type=Path)
+    p.add_argument("--display-well-track-csv", type=Path)
     return p
 
 
@@ -219,6 +229,7 @@ def make_set_drawer(
     track: pd.DataFrame,
     *,
     include_faults: bool,
+    well_label: str,
 ) -> Callable[[Any, str], dict[str, int]]:
     def draw(ax, projection: str) -> dict[str, int]:
         dfn_count = add_scale_colored_dfn_segments(ax, segments, projection)
@@ -241,7 +252,7 @@ def make_set_drawer(
             color=WELL_TRACK_COLOR,
             linewidth=WELL_TRACK_WIDTH,
             zorder=3.3,
-            label="车页1导眼井轨迹",
+            label=f"{well_label}井轨迹",
         )
         imaging_log_count = add_imaging_log_track(
             ax,
@@ -409,6 +420,122 @@ def build_csv_intersections(
     }
 
 
+def replace_local_intersection_region(
+    scanned_segments: list[ProjectionSegment],
+    local_csv: Path,
+    well_df: pd.DataFrame,
+    sections: dict[str, AttributeSection],
+) -> tuple[list[ProjectionSegment], dict[str, Any]]:
+    """Replace a saved 200 m display region without changing the wider DFN scan."""
+
+    local = pd.read_csv(local_csv, encoding="utf-8-sig", low_memory=False)
+    if "KeepForDisplay" in local.columns:
+        local = local[
+            pd.to_numeric(
+                local["KeepForDisplay"],
+                errors="coerce",
+            ).fillna(0).astype(int).eq(1)
+        ].copy()
+    for column in ("h1", "z1", "h2", "z2"):
+        local[column] = pd.to_numeric(local[column], errors="coerce")
+    local = local.dropna(subset=["h1", "z1", "h2", "z2"]).copy()
+    track = (
+        well_df[["X", "Y", "TIME"]]
+        .apply(pd.to_numeric, errors="coerce")
+        .dropna()
+        .sort_values("TIME")
+        .drop_duplicates("TIME")
+    )
+    local["center_h"] = 0.5 * (local["h1"] + local["h2"])
+    local["center_time"] = 0.5 * (local["z1"] + local["z2"])
+    x_rows = local[local["projection"].astype(str).eq("XZ")]
+    y_rows = local[local["projection"].astype(str).eq("YZ")]
+    if x_rows.empty or y_rows.empty:
+        raise ValueError("local override CSV must contain XZ and YZ segments")
+    bounds = {
+        "x_min": float(x_rows["center_h"].min()),
+        "x_max": float(x_rows["center_h"].max()),
+        "y_min": float(y_rows["center_h"].min()),
+        "y_max": float(y_rows["center_h"].max()),
+        "time_min": float(local["center_time"].min()),
+        "time_max": float(local["center_time"].max()),
+    }
+    retained: list[ProjectionSegment] = []
+    removed = 0
+    for segment in scanned_segments:
+        in_region = (
+            float(segment.center_x) >= bounds["x_min"]
+            and float(segment.center_x) <= bounds["x_max"]
+            and float(segment.center_y) >= bounds["y_min"]
+            and float(segment.center_y) <= bounds["y_max"]
+            and float(segment.center_z) >= bounds["time_min"]
+            and float(segment.center_z) <= bounds["time_max"]
+        )
+        if in_region:
+            removed += 1
+        else:
+            retained.append(segment)
+    local_segments: list[ProjectionSegment] = []
+    for index, row in local.iterrows():
+        projection = str(row["projection"])
+        center_time = float(row["center_time"])
+        center_h = float(row["center_h"])
+        horizontal = "X" if projection == "XZ" else "Y"
+        well_h = float(
+            np.interp(
+                center_time,
+                track["TIME"].to_numpy(dtype=float),
+                track[horizontal].to_numpy(dtype=float),
+            )
+        )
+        well_x = float(
+            np.interp(
+                center_time,
+                track["TIME"].to_numpy(dtype=float),
+                track["X"].to_numpy(dtype=float),
+            )
+        )
+        well_y = float(
+            np.interp(
+                center_time,
+                track["TIME"].to_numpy(dtype=float),
+                track["Y"].to_numpy(dtype=float),
+            )
+        )
+        local_segments.append(
+            ProjectionSegment(
+                polygon_index=int(index),
+                projection=projection,
+                interval=str(row.get("layer", "")),
+                center_x=(
+                    center_h if projection == "XZ" else well_x
+                ),
+                center_y=(
+                    well_y if projection == "XZ" else center_h
+                ),
+                center_z=center_time,
+                surface_distance=abs(center_h - well_h),
+                patch_area=1.0,
+                h1=float(row["h1"]),
+                z1=float(row["z1"]),
+                h2=float(row["h2"]),
+                z2=float(row["z2"]),
+                scale=str(row.get("scale", "small")).strip().lower(),
+            )
+        )
+        setattr(
+            local_segments[-1],
+            "source_category",
+            str(row.get("category", "display_override")),
+        )
+    return [*retained, *local_segments], {
+        "source_csv": str(local_csv),
+        "local_line_count": int(len(local_segments)),
+        "removed_scanned_line_count": int(removed),
+        "replacement_bounds": bounds,
+    }
+
+
 def add_scale_colored_dfn_segments(
     ax,
     segments: list[Any],
@@ -449,13 +576,159 @@ def add_scale_colored_dfn_segments(
     return count
 
 
+def reduce_imaging_zone_density(
+    segments: list[ProjectionSegment],
+    imaging_log: pd.DataFrame,
+    *,
+    keep_ratio: float,
+    half_width_m: float,
+) -> tuple[list[ProjectionSegment], dict[str, Any]]:
+    ratio = float(np.clip(keep_ratio, 0.0, 1.0))
+    if ratio >= 1.0 or not segments or imaging_log.empty:
+        return segments, {
+            "enabled": False,
+            "keep_ratio": ratio,
+            "input_segment_count": int(len(segments)),
+            "output_segment_count": int(len(segments)),
+        }
+    time_values = pd.to_numeric(
+        imaging_log["TIME"],
+        errors="coerce",
+    ).dropna()
+    time_min = float(time_values.min())
+    time_max = float(time_values.max())
+    zoom_indices = [
+        index
+        for index, segment in enumerate(segments)
+        if time_min <= float(segment.center_z) <= time_max
+        and float(segment.surface_distance) <= float(half_width_m)
+    ]
+    keep_every = max(int(round(1.0 / ratio)), 1)
+    keep_indices: set[int] = set()
+    by_projection: dict[str, int] = {}
+    for projection in ("XZ", "YZ"):
+        projection_indices = [
+            index
+            for index in zoom_indices
+            if segments[index].projection == projection
+        ]
+        projection_indices.sort(
+            key=lambda index: (
+                float(segments[index].center_z),
+                float(segments[index].h1),
+                int(segments[index].polygon_index),
+            )
+        )
+        for rank, index in enumerate(projection_indices):
+            if rank % keep_every == 0:
+                keep_indices.add(index)
+        by_projection[projection] = int(
+            len(projection_indices) - len(
+                keep_indices.intersection(projection_indices)
+            )
+        )
+    zoom_set = set(zoom_indices)
+    output = [
+        segment
+        for index, segment in enumerate(segments)
+        if index not in zoom_set or index in keep_indices
+    ]
+    return output, {
+        "enabled": True,
+        "keep_ratio": ratio,
+        "keep_every_nth": int(keep_every),
+        "time_range_ms": [time_min, time_max],
+        "half_width_m": float(half_width_m),
+        "input_segment_count": int(len(segments)),
+        "imaging_zone_input_count": int(len(zoom_indices)),
+        "imaging_zone_kept_count": int(len(keep_indices)),
+        "imaging_zone_removed_count": int(
+            len(zoom_indices) - len(keep_indices)
+        ),
+        "imaging_zone_removed_by_projection": by_projection,
+        "output_segment_count": int(len(output)),
+    }
+
+
+def reduce_rectangle_density(
+    segments: list[ProjectionSegment],
+    bounds: dict[str, float],
+    *,
+    keep_ratio: float,
+) -> tuple[list[ProjectionSegment], dict[str, Any]]:
+    ratio = float(np.clip(keep_ratio, 0.0, 1.0))
+    if ratio >= 1.0 or not segments:
+        return segments, {
+            "enabled": False,
+            "keep_ratio": ratio,
+            "input_segment_count": int(len(segments)),
+            "output_segment_count": int(len(segments)),
+        }
+    selected_indices = [
+        index
+        for index, segment in enumerate(segments)
+        if bounds["x_min"] <= float(segment.center_x) <= bounds["x_max"]
+        and bounds["y_min"] <= float(segment.center_y) <= bounds["y_max"]
+        and bounds["time_min"] <= float(segment.center_z) <= bounds["time_max"]
+    ]
+    keep_every = max(int(round(1.0 / ratio)), 1)
+    keep_indices: set[int] = set()
+    by_projection: dict[str, dict[str, int]] = {}
+    for projection in ("XZ", "YZ"):
+        indices = [
+            index
+            for index in selected_indices
+            if segments[index].projection == projection
+        ]
+        indices.sort(
+            key=lambda index: (
+                float(segments[index].center_z),
+                float(segments[index].h1),
+                int(segments[index].polygon_index),
+            )
+        )
+        kept = {
+            index for rank, index in enumerate(indices) if rank % keep_every == 0
+        }
+        keep_indices.update(kept)
+        by_projection[projection] = {
+            "input_count": int(len(indices)),
+            "kept_count": int(len(kept)),
+            "removed_count": int(len(indices) - len(kept)),
+        }
+    selected_set = set(selected_indices)
+    output = [
+        segment
+        for index, segment in enumerate(segments)
+        if index not in selected_set or index in keep_indices
+    ]
+    return output, {
+        "enabled": True,
+        "keep_ratio": ratio,
+        "keep_every_nth": int(keep_every),
+        "bounds": dict(bounds),
+        "input_segment_count": int(len(segments)),
+        "rectangle_input_count": int(len(selected_indices)),
+        "rectangle_kept_count": int(len(keep_indices)),
+        "rectangle_removed_count": int(
+            len(selected_indices) - len(keep_indices)
+        ),
+        "by_projection": by_projection,
+        "output_segment_count": int(len(output)),
+    }
+
+
 def main() -> int:
     args = parser().parse_args()
     config = read_json(args.config.resolve())
+    if args.well_name:
+        config["well_name"] = str(args.well_name)
     if args.dfn_patch_csv:
         config["dfn_patch_csv"] = str(args.dfn_patch_csv.resolve())
     if args.input_vtk:
         config["input_vtk"] = str(args.input_vtk.resolve())
+    if args.dfn_half_width_m is not None:
+        config["dfn_half_width_m"] = float(args.dfn_half_width_m)
     if args.section_window_m is not None:
         config["section_window_m"] = float(args.section_window_m)
     if args.dfn_time_padding_ms is not None:
@@ -469,9 +742,29 @@ def main() -> int:
         overview_target["max_traces_yz"] = int(args.max_traces)
         targets["overview"] = overview_target
         config["presentation_targets"] = targets
+    if args.imaging_log_csv:
+        config["step3_imaging_group_csvs"] = [
+            str(path.resolve()) for path in args.imaging_log_csv
+        ]
     reference = read_json(args.reference_summary.resolve())
     output_dir = args.output_dir.resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
+    if args.display_well_track_csv is not None:
+        display_well_track = pd.read_csv(
+            args.display_well_track_csv.resolve(),
+            encoding="utf-8-sig",
+            low_memory=False,
+        )
+        display_well_track = display_well_track[
+            ["X", "Y", "TIME"]
+        ].apply(pd.to_numeric, errors="coerce").dropna()
+        display_well_track = (
+            display_well_track.sort_values("TIME")
+            .drop_duplicates("TIME")
+            .reset_index(drop=True)
+        )
+    else:
+        display_well_track = None
 
     overview_config = dict(config)
     overview_config["target_block"] = dict(config.get("overview_target_block") or {})
@@ -495,6 +788,8 @@ def main() -> int:
         overview = prepare_geometry(overview_config)
     else:
         overview = initial_overview
+    if display_well_track is None:
+        display_well_track = overview.well_df.copy()
     overview.summary["scope_name"] = "overview"
     reference_geometry = dict(reference["scope_geometry"]["overview"])
     section_time_mode = str(config.get("section_time_mode", "")).strip()
@@ -605,25 +900,180 @@ def main() -> int:
             "YZ": set_display_bounds(sections["YZ"], reference_geometry),
         }
 
-    print(
-        "[scale-wiggle-sand] 扫描Step8矿区DFN"
-        "（一次扫描，按大/中/小尺度着色）",
-        flush=True,
-    )
     scan_args = build_namespace(
         config, float(config.get("dfn_half_width_m", 50.0))
     )
-    dfn_patch_csv = infer_dfn_patch_csv(config)
-    dfn_patches = load_dfn_patch_frame(dfn_patch_csv)
     scan_args.well_trajectory_csv = overview.well_path
     scan_args.selected_well_name = overview.well_name
-    all_segments, scan = build_csv_intersections(
-        dfn_patches,
-        overview.well_df,
-        sections,
-        half_width_m=float(config.get("dfn_half_width_m", 50.0)),
-    )
+    dfn_patch_csv = infer_dfn_patch_csv(config)
+    dfn_patches = pd.DataFrame()
+    if args.reuse_dfn_intersections_csv:
+        reused = pd.read_csv(
+            args.reuse_dfn_intersections_csv.resolve(),
+            encoding="utf-8-sig",
+            low_memory=False,
+        )
+        all_segments = []
+        for row in reused.itertuples(index=False):
+            projection = str(row.projection)
+            center_time = float(row.center_time)
+            center_h = 0.5 * (float(row.h1) + float(row.h2))
+            axis = sections[projection].h
+            if not (
+                float(axis[0])
+                <= center_h
+                <= float(axis[-1])
+                and float(sections[projection].display_time_min)
+                <= center_time
+                <= float(sections[projection].display_time_max)
+            ):
+                continue
+            all_segments.append(
+                ProjectionSegment(
+                    polygon_index=int(row.patch_id),
+                    projection=projection,
+                    interval=str(row.layer),
+                    center_x=float(row.center_x),
+                    center_y=float(row.center_y),
+                    center_z=center_time,
+                    surface_distance=abs(
+                        float(center_h)
+                        - float(
+                            np.interp(
+                                center_time,
+                                overview.well_df["TIME"],
+                                overview.well_df[
+                                    "X" if projection == "XZ" else "Y"
+                                ],
+                            )
+                        )
+                    ),
+                    patch_area=1.0,
+                    h1=float(row.h1),
+                    z1=float(row.z1),
+                    h2=float(row.h2),
+                    z2=float(row.z2),
+                    scale=str(row.scale).strip().lower(),
+                )
+            )
+        scan = {
+            "geometry_source": "REUSED_DFN_INTERSECTIONS_CSV",
+            "source_csv": str(
+                args.reuse_dfn_intersections_csv.resolve()
+            ),
+            "patch_count": int(len(reused)),
+            "selected_segment_count": int(len(all_segments)),
+        }
+        print(
+            f"[scale-wiggle-sand] 复用DFN交线："
+            f"{len(all_segments)} 条",
+            flush=True,
+        )
+    else:
+        print(
+            "[scale-wiggle-sand] 扫描Step8矿区DFN"
+            "（一次扫描，按大/中/小尺度着色）",
+            flush=True,
+        )
+        dfn_patches = load_dfn_patch_frame(dfn_patch_csv)
+        all_segments, scan = build_csv_intersections(
+            dfn_patches,
+            overview.well_df,
+            sections,
+            half_width_m=float(config.get("dfn_half_width_m", 50.0)),
+        )
     all_segments_before_filter = len(all_segments)
+    local_override_summary: dict[str, Any] | None = None
+    if args.local_override_intersections_csv:
+        all_segments, local_override_summary = (
+            replace_local_intersection_region(
+                all_segments,
+                args.local_override_intersections_csv.resolve(),
+                overview.well_df,
+                sections,
+            )
+        )
+    imaging_log_paths = [
+        Path(value).expanduser().resolve()
+        for value in (
+            args.imaging_log_csv
+            or config.get("step3_imaging_group_csvs", [])
+        )
+    ]
+    if not imaging_log_paths:
+        raise ValueError("no imaging-log CSV configured for sandstone section")
+    imaging_log = load_imaging_log_track(
+        imaging_log_paths,
+        well_name=overview.well_name,
+        target_block=dict(config["overview_target_block"]),
+    )
+    imaging_log_summary = imaging_log_track_summary(imaging_log)
+    imaging_density_summary: dict[str, Any] | None = None
+    if args.imaging_density_keep_ratio is not None:
+        all_segments, imaging_density_summary = (
+            reduce_imaging_zone_density(
+                all_segments,
+                imaging_log,
+                keep_ratio=float(args.imaging_density_keep_ratio),
+                half_width_m=float(
+                    args.imaging_density_half_width_m
+                ),
+            )
+        )
+    rectangle_density_summary: dict[str, Any] | None = None
+    if args.rectangle_density_keep_ratio is not None:
+        if args.rectangle_density_bounds_json is None:
+            raise ValueError(
+                "--rectangle-density-bounds-json is required with "
+                "--rectangle-density-keep-ratio"
+            )
+        bounds_source = read_json(
+            args.rectangle_density_bounds_json.resolve()
+        )
+        override = dict(bounds_source.get("local_intersection_override") or {})
+        bounds = dict(override.get("replacement_bounds") or {})
+        if not bounds:
+            raise ValueError(
+                "rectangle density bounds JSON has no "
+                "local_intersection_override.replacement_bounds"
+            )
+        all_segments, rectangle_density_summary = (
+            reduce_rectangle_density(
+                all_segments,
+                {
+                    key: float(value) for key, value in bounds.items()
+                },
+                keep_ratio=float(args.rectangle_density_keep_ratio),
+            )
+        )
+    if args.intersection_output_csv:
+        intersection_path = args.intersection_output_csv.resolve()
+        intersection_path.parent.mkdir(parents=True, exist_ok=True)
+        pd.DataFrame(
+            [
+                {
+                    "projection": segment.projection,
+                    "layer": INTERVAL_BY_LAYER.get(
+                        str(segment.interval),
+                        str(segment.interval),
+                    ),
+                    "scale": segment.scale,
+                    "patch_id": segment.polygon_index,
+                    "center_x": segment.center_x,
+                    "center_y": segment.center_y,
+                    "center_time": segment.center_z,
+                    "h1": segment.h1,
+                    "z1": segment.z1,
+                    "h2": segment.h2,
+                    "z2": segment.z2,
+                }
+                for segment in all_segments
+            ]
+        ).to_csv(
+            intersection_path,
+            index=False,
+            encoding="utf-8-sig",
+        )
     display = {
         "display_x_min": float(overview.summary["display_x_min"]),
         "display_x_max": float(overview.summary["display_x_max"]),
@@ -675,22 +1125,6 @@ def main() -> int:
             flush=True,
         )
 
-    imaging_log_paths = [
-        Path(value).expanduser().resolve()
-        for value in (
-            args.imaging_log_csv
-            or config.get("step3_imaging_group_csvs", [])
-        )
-    ]
-    if not imaging_log_paths:
-        raise ValueError("no imaging-log CSV configured for sandstone section")
-    imaging_log = load_imaging_log_track(
-        imaging_log_paths,
-        well_name=overview.well_name,
-        target_block=dict(config["overview_target_block"]),
-    )
-    imaging_log_summary = imaging_log_track_summary(imaging_log)
-
     layer_manifest: dict[str, Any] | None = None
     if args.layer_output_dir:
         layer_dir = args.layer_output_dir.resolve()
@@ -706,7 +1140,7 @@ def main() -> int:
             xz_section=sections["XZ"],
             yz_section=sections["YZ"],
             curves=curves,
-            track=overview.well_df,
+            track=display_well_track,
             faults={
                 projection: [
                     segment
@@ -759,8 +1193,8 @@ def main() -> int:
             )
             h_column = "X" if projection == "XZ" else "Y"
             ax.plot(
-                overview.well_df[h_column],
-                overview.well_df["TIME"],
+                display_well_track[h_column],
+                display_well_track["TIME"],
                 color=WELL_TRACK_COLOR,
                 linewidth=WELL_TRACK_WIDTH,
                 zorder=3.3,
@@ -788,7 +1222,7 @@ def main() -> int:
                 float(reference["display"]["seismic_symmetric_limit"]),
                 overlay_drawer=base_drawer,
                 scope_label=str(config.get("section_scope_label", "矿区尺度")),
-                product_title="车页1导眼：变面积剖面底图",
+                product_title=f"{overview.well_name}：变面积剖面底图",
                 draw_well=False,
             )
         layer_manifest = {
@@ -809,8 +1243,9 @@ def main() -> int:
             selected_segments,
             faults,
             imaging_log,
-            overview.well_df,
+            display_well_track,
             include_faults=scale_set.include_faults,
+            well_label=overview.well_name,
         )
         for offset, projection in enumerate(("XZ", "YZ")):
             number = scale_set.number + offset
@@ -831,7 +1266,7 @@ def main() -> int:
                 limit,
                 overlay_drawer=capture,
                 scope_label=str(config.get("section_scope_label", "矿区尺度")),
-                product_title=f"车页1导眼：{scale_set.label}DFN",
+                product_title=f"{overview.well_name}：{scale_set.label}DFN",
                 draw_well=False,
             )
             images.append(
@@ -879,6 +1314,10 @@ def main() -> int:
             row["overlay"]["imaging_log_segment_count"] > 0
             for row in images
         ),
+        "display_well_track_reaches_section_top": bool(
+            float(display_well_track["TIME"].min())
+            <= float(sections["XZ"].display_time_min) + 1.0e-6
+        ),
         "trace_counts_match_expected": {
             row["projection"]: row["wiggle_trace_count"] for row in images
         }
@@ -912,6 +1351,22 @@ def main() -> int:
             "separate_legend": True,
         },
         "background": "OBN地震波形+正振幅变面积",
+        "well_track": {
+            "csv": (
+                str(args.display_well_track_csv.resolve())
+                if args.display_well_track_csv is not None
+                else None
+            ),
+            "time_range_ms": [
+                float(display_well_track["TIME"].min()),
+                float(display_well_track["TIME"].max()),
+            ],
+            "sample_count": int(len(display_well_track)),
+            "reaches_section_top": bool(
+                float(display_well_track["TIME"].min())
+                <= float(sections["XZ"].display_time_min) + 1.0e-6
+            ),
+        },
         "imaging_log": imaging_log_summary,
         "color_semantics": {
             "color": {
@@ -938,7 +1393,11 @@ def main() -> int:
             "csv": str(dfn_patch_csv),
             "vtk": str(scan_args.input_vtk),
             "is_step8_well_corrected": True,
-            "patch_count": int(len(dfn_patches)),
+            "patch_count": int(
+                len(dfn_patches)
+                if len(dfn_patches)
+                else scan.get("patch_count", 0)
+            ),
             "geometry_policy": "STEP8_CSV DipAzimuthDeg/DipDeg with LengthM",
             "scan": scan,
             "visible_filter_enabled": False,
@@ -946,6 +1405,9 @@ def main() -> int:
             "segments_after_filter": int(len(all_segments)),
             "segments_suppressed": int(all_segments_before_filter - len(all_segments)),
         },
+        "local_intersection_override": local_override_summary,
+        "imaging_zone_density_reduction": imaging_density_summary,
+        "rectangle_density_reduction": rectangle_density_summary,
         "fault_source": {
             **fault_scan,
             "visible_filter_enabled": False,

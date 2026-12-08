@@ -1,0 +1,5 @@
+{
+  "_extends": "/home/tyh/projects/petroleum/code/GAN-DFN/优化阶段二/正式主线/step8_dfn_well_correction/configs/formal_mine_multiscale_flow_v1_seg1_small10x_medium_unlimited_v1.json",
+  "version": "formal_mine_multiscale_flow_v1_seg1_continuous_decay_v1",
+  "output_dir": "/home/tyh/projects/petroleum/code/GAN-DFN/优化阶段二/正式主线/output/formal_mine_multiscale_flow_v1_seg1/step8_well_correction_continuous_decay_v1"
+}

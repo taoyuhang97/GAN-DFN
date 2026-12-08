@@ -50,6 +50,30 @@ def _histogram_overlap(
     return float(np.minimum(reference_fraction, selected_fraction).sum())
 
 
+def continuous_influence_weight(
+    distance_m: float,
+    time_offset_ms: float,
+    *,
+    radial_scale_m: float,
+    radial_power: float,
+    time_scale_ms: float,
+    time_power: float,
+    minimum_weight: float = 0.0,
+) -> float:
+    """Return a smooth radial/time influence weight with an optional cutoff."""
+
+    radial_scale = max(float(radial_scale_m), 1.0e-9)
+    time_scale = max(float(time_scale_ms), 1.0e-9)
+    radial_term = (
+        max(float(distance_m), 0.0) / radial_scale
+    ) ** max(float(radial_power), 1.0e-9)
+    time_term = (
+        abs(float(time_offset_ms)) / time_scale
+    ) ** max(float(time_power), 1.0e-9)
+    value = float(math.exp(-(radial_term + time_term)))
+    return value if value >= max(float(minimum_weight), 0.0) else 0.0
+
+
 def _selection_scores(imaging: pd.DataFrame) -> np.ndarray:
     working = imaging.reset_index(drop=True).copy()
     azimuth = _safe_numeric(working.get("Frac_Azimuth", working.get("FracAzimuth", pd.Series(np.nan, index=working.index)))).fillna(0.0)
@@ -166,15 +190,20 @@ def calibrate_imaging_point_controls(
     out["ImagingMatchSelectionReason"] = np.where(imaging_mask, "candidate", "not_imaging_control")
 
     enabled = bool(config.get("enable_imaging_point_match_calibration", False))
+    keep_all_valid = bool(config.get("imaging_match_keep_all_valid", False))
     minimum_ratio = float(config.get("imaging_match_ratio_min", 0.85))
     maximum_ratio = float(config.get("imaging_match_ratio_max", 0.90))
     target_ratio = float(config.get("imaging_match_ratio_target", 0.875))
     imaging_indices = out.index[imaging_mask].to_numpy(dtype=int)
     total_points = int(point_weight.loc[imaging_indices].sum())
-    if not enabled or total_points == 0:
+    if not enabled or keep_all_valid or total_points == 0:
         out.loc[imaging_mask, "ImagingMatchSelected"] = 1
         out.loc[imaging_mask, "ImagingMatchSelectionReason"] = (
-            "calibration_disabled" if not enabled else "no_imaging_points"
+            "selected_all_valid_imaging_controls"
+            if keep_all_valid and total_points
+            else "calibration_disabled"
+            if not enabled
+            else "no_imaging_points"
         )
         selected_points = total_points
         lower_points = total_points
@@ -236,6 +265,7 @@ def calibrate_imaging_point_controls(
     audit = all_imaging[[column for column in audit_columns if column in all_imaging.columns]].copy()
     summary = {
         "enabled": enabled,
+        "keep_all_valid": keep_all_valid,
         "control_row_count": int(len(imaging_indices)),
         "original_imaging_point_count": int(total_points),
         "minimum_match_point_count": int(lower_points),
@@ -276,7 +306,8 @@ def build_radial_density_compensation_requests(
         "X", "Y", "TIME", "RadialDistanceM", "RadialWeight",
         "TargetAreaDensity", "CurrentAreaDensity", "DeficitAreaDensity",
         "CompensationAreaM2", "CompensationPatchCount", "Frac_Azimuth", "Frac_Dip",
-        "ReferencePointWeight",
+        "ReferencePointWeight", "ContinuousRadialWeight",
+        "ContinuousTimeWeight", "ContinuousInfluenceWeight",
     ]
     if not enabled or selected_imaging_controls.empty:
         return pd.DataFrame(columns=columns), pd.DataFrame(), {
@@ -293,6 +324,26 @@ def build_radial_density_compensation_requests(
     time_bin_ms = max(float(config.get("density_compensation_time_bin_ms", 100.0)), 1.0)
     compensation_fraction = float(np.clip(config.get("density_compensation_fraction", 0.65), 0.0, 1.0))
     decay_m = max(float(config.get("density_compensation_decay_m", 150.0)), 1.0)
+    continuous_decay = dict(config.get("continuous_influence_decay", {}))
+    radial_scale_m = max(
+        float(continuous_decay.get("radial_scale_m", decay_m)),
+        1.0,
+    )
+    radial_power = max(
+        float(continuous_decay.get("radial_power", 1.0)),
+        1.0e-9,
+    )
+    time_scale_ms = max(
+        float(continuous_decay.get("time_scale_ms", 50.0)),
+        1.0,
+    )
+    time_power = max(
+        float(continuous_decay.get("time_power", 1.0)),
+        1.0e-9,
+    )
+    minimum_influence = float(
+        continuous_decay.get("minimum_weight", 0.0)
+    )
     minimum_radius = max(float(config.get("density_compensation_min_radius_m", 10.0)), 0.0)
     max_per_bin = max(int(config.get("density_compensation_max_patches_per_ring_bin", 20)), 0)
     max_total = max(int(config.get("density_compensation_max_total_patches", 5000)), 0)
@@ -380,6 +431,20 @@ def build_radial_density_compensation_requests(
             if bin_controls.empty:
                 continue
             reference_weight = float(bin_controls["RawPointWeight"].sum())
+            reference_time = float(
+                _safe_numeric(bin_controls["TIME"])
+                .dropna()
+                .median()
+            )
+            continuous_time_weight = continuous_influence_weight(
+                0.0,
+                bin_center - reference_time,
+                radial_scale_m=radial_scale_m,
+                radial_power=radial_power,
+                time_scale_ms=time_scale_ms,
+                time_power=time_power,
+                minimum_weight=minimum_influence,
+            )
             well_x = float(np.interp(bin_center, track_times, track_x))
             well_y = float(np.interp(bin_center, track_times, track_y))
             well_density = reference_weight * well_patch_template_area / inner_area
@@ -411,8 +476,17 @@ def build_radial_density_compensation_requests(
                 ring_area = math.pi * max(ring_max**2 - effective_min**2, 1.0)
                 current_density = current_area.get(band_index, 0.0) / ring_area
                 midpoint = 0.5 * (effective_min + ring_max)
-                radial_weight = math.exp(-max(midpoint - inner_radius, 0.0) / decay_m)
-                target_density = well_density * radial_weight
+                radial_weight = continuous_influence_weight(
+                    midpoint,
+                    0.0,
+                    radial_scale_m=radial_scale_m,
+                    radial_power=radial_power,
+                    time_scale_ms=time_scale_ms,
+                    time_power=time_power,
+                    minimum_weight=minimum_influence,
+                )
+                continuous_weight = radial_weight * continuous_time_weight
+                target_density = well_density * continuous_weight
                 deficit = max(target_density - current_density, 0.0)
                 required_area = deficit * ring_area * compensation_fraction
                 requested = int(
@@ -432,6 +506,9 @@ def build_radial_density_compensation_requests(
                         "CompensationTemplateAreaM2": compensation_template_area,
                         "WellReferenceAreaDensity": well_density,
                         "RadialWeight": radial_weight,
+                        "ContinuousRadialWeight": radial_weight,
+                        "ContinuousTimeWeight": continuous_time_weight,
+                        "ContinuousInfluenceWeight": continuous_weight,
                         "TargetAreaDensity": target_density,
                         "CurrentAreaDensity": current_density,
                         "DeficitAreaDensity": deficit,
@@ -480,6 +557,9 @@ def build_radial_density_compensation_requests(
                             "Frac_Azimuth": azimuth % 360.0,
                             "Frac_Dip": float(np.clip(dip, 1.0, 89.0)),
                             "ReferencePointWeight": reference_weight,
+                            "ContinuousRadialWeight": radial_weight,
+                            "ContinuousTimeWeight": continuous_time_weight,
+                            "ContinuousInfluenceWeight": continuous_weight,
                         }
                     )
                 if len(requests) >= max_total:
@@ -498,6 +578,13 @@ def build_radial_density_compensation_requests(
         "time_bin_ms": time_bin_ms,
         "compensation_fraction": compensation_fraction,
         "decay_m": decay_m,
+        "continuous_influence_decay": {
+            "radial_scale_m": radial_scale_m,
+            "radial_power": radial_power,
+            "time_scale_ms": time_scale_ms,
+            "time_power": time_power,
+            "minimum_weight": minimum_influence,
+        },
         "minimum_radius_m": minimum_radius,
         "request_count": int(len(request_df)),
         "requests_by_band": {
@@ -602,15 +689,26 @@ def summarize_imaging_match_patches(
     minimum_points = int(calibration_summary.get("minimum_match_point_count", 0))
     maximum_points = int(calibration_summary.get("maximum_match_point_count", 0))
     ratio = float(matched_weight / original_points) if original_points else None
+    keep_all_valid = bool(calibration_summary.get("keep_all_valid", False))
+    geometry_minimum_ratio = float(
+        config.get("imaging_geometry_match_ratio_min", 0.95)
+    )
+    geometry_ratio_within_contract = bool(
+        original_points == 0
+        or (
+            ratio is not None
+            and ratio >= geometry_minimum_ratio
+            if keep_all_valid
+            else minimum_points <= matched_weight <= maximum_points
+        )
+    )
     return {
         **calibration_summary,
         "geometry_match_patch_count": int(len(patches)),
         "geometry_matched_point_count": int(matched_weight),
         "geometry_match_ratio": ratio,
-        "geometry_match_ratio_within_required_interval": bool(
-            original_points == 0
-            or (minimum_points <= matched_weight <= maximum_points)
-        ),
+        "geometry_match_minimum_ratio": geometry_minimum_ratio,
+        "geometry_match_ratio_within_required_interval": geometry_ratio_within_contract,
         "missing_control_count": int(len(missing_ids)),
         "missing_control_ids": missing_ids[:50],
         "plane_distance_tolerance_m": plane_tolerance_m,

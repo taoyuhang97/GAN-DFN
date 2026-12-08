@@ -197,7 +197,30 @@ def load_control_points(path: Path, target_block: dict[str, Any]) -> pd.DataFram
     return out
 
 
-def load_step3_imaging_controls(paths: list[Path], well_name: str, target_block: dict[str, Any]) -> pd.DataFrame:
+def imaging_well_name_from_group(df: pd.DataFrame, path: Path) -> str:
+    """Resolve the actual well from a per-well Step3 imaging group file."""
+
+    for column in ("WellName", "WellSegment"):
+        if column not in df.columns:
+            continue
+        values = df[column].dropna().astype(str).str.strip()
+        values = values[values.ne("")]
+        if not values.empty:
+            return str(values.iloc[0])
+    if "SampleID" in df.columns:
+        values = df["SampleID"].dropna().astype(str)
+        if not values.empty:
+            sample_id = str(values.iloc[0])
+            for separator in ("_沙三段", "_沙四段", "_上部复合层", "_太古界风化壳"):
+                if separator in sample_id:
+                    return sample_id.split(separator, 1)[0]
+    return path.name.split("_", 1)[0]
+
+
+def load_step3_imaging_controls(
+    paths: list[Path],
+    target_block: dict[str, Any],
+) -> pd.DataFrame:
     parts: list[pd.DataFrame] = []
     for path in paths:
         df = read_csv_flexible(path, low_memory=False)
@@ -206,7 +229,7 @@ def load_step3_imaging_controls(paths: list[Path], well_name: str, target_block:
         if missing:
             raise ValueError(f"Step3 imaging group csv missing columns {missing}: {path}")
         work = df[pd.to_numeric(df["GT_POINT_FLAG"], errors="coerce").fillna(0).astype(int).eq(1)].copy()
-        work["WellName"] = well_name
+        work["WellName"] = imaging_well_name_from_group(work, path)
         work["Step3GroupCSV"] = str(path)
         parts.append(work)
     if not parts:
@@ -256,7 +279,10 @@ def load_step3_imaging_controls(paths: list[Path], well_name: str, target_block:
     return work[keep].sort_values(["WellName", "LayerGroup", "TIME", "WellControlSampleID"]).reset_index(drop=True)
 
 
-def load_step3_imaging_time_windows(paths: list[Path], well_name: str, target_block: dict[str, Any]) -> pd.DataFrame:
+def load_step3_imaging_time_windows(
+    paths: list[Path],
+    target_block: dict[str, Any],
+) -> pd.DataFrame:
     rows: list[dict[str, Any]] = []
     for path in paths:
         df = read_csv_flexible(path, low_memory=False)
@@ -282,7 +308,7 @@ def load_step3_imaging_time_windows(paths: list[Path], well_name: str, target_bl
             continue
         rows.append(
             {
-                "WellName": well_name,
+                "WellName": imaging_well_name_from_group(work, path),
                 "LayerGroup": layer,
                 "TimeMin": float(work["TIME"].min()),
                 "TimeMax": float(work["TIME"].max()),
@@ -293,12 +319,47 @@ def load_step3_imaging_time_windows(paths: list[Path], well_name: str, target_bl
 
 
 def merge_step3_imaging_controls(step4_df: pd.DataFrame, step3_df: pd.DataFrame, windows: pd.DataFrame, config: dict[str, Any]) -> pd.DataFrame:
+    priority_mode = str(
+        config.get(
+            "imaging_control_priority_mode",
+            "overlapping_windows",
+        )
+    ).strip().lower()
+    removed_step4_count = 0
+    imaging_pairs: list[tuple[str, str]] = []
     if step3_df.empty:
         out = step4_df.copy()
         out["ControlPointID"] = ["ctrl_%06d" % (idx + 1) for idx in range(len(out))]
+        config["_imaging_source_priority_summary"] = {
+            "mode": priority_mode,
+            "imaging_well_layer_pairs": [],
+            "removed_step4_control_count": 0,
+            "fallback": "step4_for_all_wells_without_valid_imaging",
+        }
         return out
     filtered = step4_df.copy()
-    if bool(config.get("replace_step4_inside_step3_imaging_windows", True)) and not windows.empty:
+    if priority_mode == "well_layer":
+        imaging_pairs = sorted(
+            {
+                (
+                    str(row["WellName"]),
+                    str(row["LayerGroup"]),
+                )
+                for _, row in step3_df[["WellName", "LayerGroup"]]
+                .drop_duplicates()
+                .iterrows()
+            }
+        )
+        keep = pd.Series(True, index=filtered.index)
+        for well_name, layer in imaging_pairs:
+            mask = (
+                filtered["WellName"].astype(str).eq(well_name)
+                & filtered["LayerGroup"].astype(str).eq(layer)
+            )
+            removed_step4_count += int(mask.sum())
+            keep.loc[mask] = False
+        filtered = filtered.loc[keep].copy()
+    elif bool(config.get("replace_step4_inside_step3_imaging_windows", True)) and not windows.empty:
         padding = float(config.get("step3_imaging_window_time_padding_ms", 1.0))
         keep = pd.Series(True, index=filtered.index)
         for _, window in windows.iterrows():
@@ -309,9 +370,19 @@ def merge_step3_imaging_controls(step4_df: pd.DataFrame, step3_df: pd.DataFrame,
             )
             keep.loc[mask] = False
         filtered = filtered.loc[keep].copy()
+        removed_step4_count = int((~keep).sum())
     out = pd.concat([filtered, step3_df], ignore_index=True, sort=False)
     out = out.sort_values(["WellName", "LayerGroup", "TIME", "WellControlSampleID"]).reset_index(drop=True)
     out["ControlPointID"] = ["ctrl_%06d" % (idx + 1) for idx in range(len(out))]
+    config["_imaging_source_priority_summary"] = {
+        "mode": priority_mode,
+        "imaging_well_layer_pairs": [
+            {"well_name": well, "layer": layer}
+            for well, layer in imaging_pairs
+        ],
+        "removed_step4_control_count": int(removed_step4_count),
+        "fallback": "step4_only_for_well_layer_pairs_without_valid_imaging",
+    }
     return out
 
 
@@ -576,6 +647,118 @@ def build_well_modifiable_mask(df: pd.DataFrame) -> pd.Series:
     return mask
 
 
+def lock_non_small_geometry(
+    initial_df: pd.DataFrame,
+    corrected_df: pd.DataFrame,
+) -> tuple[pd.DataFrame, dict[str, Any]]:
+    """Restore medium/large geometry after Step8 while keeping confidence edits."""
+
+    out = corrected_df.copy()
+    geometry_columns = [
+        "CenterX",
+        "CenterY",
+        "CenterTime",
+        "LengthM",
+        "HeightTimeMs",
+        "AzimuthDeg",
+        "DipAzimuthDeg",
+        "DipDeg",
+        "PatchAreaM2",
+        *[f"V{index}{axis}" for index in range(1, 5) for axis in "XYZ"],
+    ]
+    geometry_columns = [
+        column
+        for column in geometry_columns
+        if column in initial_df.columns and column in out.columns
+    ]
+    initial_protected = initial_df[
+        initial_df["FractureScale"]
+        .astype(str)
+        .str.lower()
+        .isin({"medium", "large"})
+    ].copy()
+    corrected_protected_mask = (
+        out["FractureScale"]
+        .astype(str)
+        .str.lower()
+        .isin({"medium", "large"})
+    )
+    corrected_protected_ids = (
+        out.loc[corrected_protected_mask, "PatchID"].astype(str)
+    )
+    initial_by_id = initial_protected.set_index(
+        initial_protected["PatchID"].astype(str)
+    )
+    missing_ids = sorted(
+        set(corrected_protected_ids).difference(initial_by_id.index)
+    )
+    corrected_positions_by_id = {
+        str(patch_id): int(position)
+        for position, patch_id in out["PatchID"].astype(str).items()
+    }
+    changed_before_lock_mask = pd.Series(
+        False,
+        index=initial_by_id.index,
+    )
+    if geometry_columns:
+        for patch_id in corrected_protected_ids:
+            if patch_id not in initial_by_id.index:
+                continue
+            if str(patch_id) not in corrected_positions_by_id:
+                continue
+            corrected_position = corrected_positions_by_id[str(patch_id)]
+            source = initial_by_id.loc[patch_id]
+            for column in geometry_columns:
+                current = out.at[corrected_position, column]
+                expected = source[column]
+                if pd.notna(current) and pd.notna(expected):
+                    if not np.isclose(
+                        float(current),
+                        float(expected),
+                        rtol=0.0,
+                        atol=1.0e-9,
+                    ):
+                        changed_before_lock_mask.at[patch_id] = True
+                elif pd.isna(current) != pd.isna(expected):
+                    changed_before_lock_mask.at[patch_id] = True
+                out.at[corrected_position, column] = expected
+    out["NonSmallGeometryLocked"] = corrected_protected_mask.astype(int)
+    missing_initial_ids = sorted(
+        set(initial_by_id.index).difference(
+            set(corrected_protected_ids)
+        )
+    )
+    return out, {
+        "status": (
+            "pass"
+            if not missing_ids and not missing_initial_ids
+            else "fail"
+        ),
+        "protected_patch_count": int(len(initial_by_id)),
+        "medium_patch_count": int(
+            initial_protected["FractureScale"]
+            .astype(str)
+            .str.lower()
+            .eq("medium")
+            .sum()
+        ),
+        "large_patch_count": int(
+            initial_protected["FractureScale"]
+            .astype(str)
+            .str.lower()
+            .eq("large")
+            .sum()
+        ),
+        "geometry_changed_before_lock_count": int(
+            changed_before_lock_mask.sum()
+        ),
+        "protected_geometry_columns": geometry_columns,
+        "missing_new_patch_ids": missing_ids[:50],
+        "missing_initial_patch_ids": missing_initial_ids[:50],
+        "confidence_adjustment_preserved": True,
+    }
+
+
 def build_patch_tree(
     df: pd.DataFrame,
     layer: str,
@@ -822,7 +1005,16 @@ def build_seismic_guided_density_patches(
             "created_patch_count": 0,
         }
     well_names = {str(value) for value in spec.get("control_well_names", [])}
+    source_names = {
+        str(value)
+        for value in spec.get("control_sources", [])
+        if str(value).strip()
+    }
     controls = control_df[control_df["WellName"].astype(str).isin(well_names)].copy()
+    if source_names and "ControlSource" in controls.columns:
+        controls = controls[
+            controls["ControlSource"].astype(str).isin(source_names)
+        ].copy()
     if controls.empty:
         return pd.DataFrame(), pd.DataFrame(), {
             "enabled": True,
@@ -859,6 +1051,8 @@ def build_seismic_guided_density_patches(
     template_limit = int(spec.get("max_local_templates_per_scale", 20))
     minimum_radius = float(spec.get("minimum_radius_m", 10.0))
     minimum_similarity = float(spec.get("minimum_similarity", 0.0))
+    reference_time_radius = float(spec.get("reference_time_radius_ms", 40.0))
+    reference_limit = int(spec.get("reference_max_controls", 50))
     size_multiplier = float(spec.get("patch_size_multiplier", 0.9))
     height_multiplier = float(spec.get("patch_height_multiplier", 0.9))
     max_total = int(spec.get("max_total_patches", 300))
@@ -876,6 +1070,53 @@ def build_seismic_guided_density_patches(
             {"AntTrack": 0.2, "Coherence": 10.0, "CurvatureMax": 0.01},
         ).items()
     }
+    large_influence_spec = dict(
+        spec.get("large_fracture_influence", {})
+    )
+    large_influence_enabled = bool(
+        large_influence_spec.get("enabled", True)
+    )
+    large_xy_radius = max(
+        float(large_influence_spec.get("xy_radius_m", 300.0)),
+        1.0,
+    )
+    large_time_radius = max(
+        float(large_influence_spec.get("time_radius_ms", 100.0)),
+        1.0,
+    )
+    large_score_weight = max(
+        float(large_influence_spec.get("score_weight", 0.35)),
+        0.0,
+    )
+    large_orientation_max_weight = float(
+        np.clip(
+            large_influence_spec.get("orientation_max_weight", 0.35),
+            0.0,
+            1.0,
+        )
+    )
+    continuous_decay_spec = dict(
+        spec.get("continuous_influence_decay", {})
+    )
+    continuous_radial_scale_m = max(
+        float(continuous_decay_spec.get("radial_scale_m", 180.0)),
+        1.0,
+    )
+    continuous_radial_power = max(
+        float(continuous_decay_spec.get("radial_power", 1.6)),
+        1.0e-9,
+    )
+    continuous_time_scale_ms = max(
+        float(continuous_decay_spec.get("time_scale_ms", 20.0)),
+        1.0,
+    )
+    continuous_time_power = max(
+        float(continuous_decay_spec.get("time_power", 1.5)),
+        1.0e-9,
+    )
+    continuous_minimum_weight = float(
+        continuous_decay_spec.get("minimum_weight", 0.02)
+    )
     volume_paths = {
         str(name): Path(str(path)).resolve()
         for name, path in dict(spec["volume_paths"]).items()
@@ -895,11 +1136,58 @@ def build_seismic_guided_density_patches(
     patch_rows: list[dict[str, Any]] = []
     audit_rows: list[dict[str, Any]] = []
     serial = 0
+    processed_event_count = 0
+    grouped_controls = [
+        (key, group.copy())
+        for key, group in controls.sort_values(
+            ["WellName", "LayerGroup", "TIME"]
+        ).groupby(["WellName", "LayerGroup"], dropna=False)
+    ]
+    total_group_event_count = max(
+        sum(len(group) for _, group in grouped_controls),
+        1,
+    )
     try:
-        for (well_name, layer), well_controls in controls.sort_values(["WellName", "LayerGroup", "TIME"]).groupby(
-            ["WellName", "LayerGroup"],
-            dropna=False,
-        ):
+        for (well_name, layer), well_controls in grouped_controls:
+            remaining_budget = max(max_total - len(patch_rows), 0)
+            if remaining_budget == 0:
+                break
+            group_budget = max(
+                1,
+                int(
+                    round(
+                        max_total
+                        * len(well_controls)
+                        / total_group_event_count
+                    )
+                ),
+            )
+            group_budget = min(group_budget, remaining_budget)
+            max_event_count = max(
+                1,
+                int(math.ceil(group_budget / max(len(bands), 1))),
+            )
+            event_controls = well_controls.sort_values("TIME")
+            if len(event_controls) > max_event_count:
+                selected_positions = np.unique(
+                    np.rint(
+                        np.linspace(
+                            0,
+                            len(event_controls) - 1,
+                            max_event_count,
+                        )
+                    ).astype(int)
+                )
+                event_controls = event_controls.iloc[
+                    selected_positions
+                ].copy()
+            processed_event_count += int(len(event_controls))
+            reference_controls = well_controls[
+                ["WellControlSampleID", "X", "Y", "TIME"]
+            ].reset_index(drop=True).copy()
+            reference_attributes = sampler.sample_points(
+                reference_controls[["X", "Y", "TIME"]]
+            )
             layer_pool = initial_df[
                 initial_df["LayerGroup"].astype(str).eq(str(layer))
                 & initial_df["FractureScale"].astype(str).str.lower().isin(allowed_scales)
@@ -907,6 +1195,31 @@ def build_seismic_guided_density_patches(
             ].copy()
             if layer_pool.empty:
                 continue
+            large_pool = initial_df[
+                initial_df["LayerGroup"].astype(str).eq(str(layer))
+                & initial_df["FractureScale"]
+                .astype(str)
+                .str.lower()
+                .eq("large")
+            ].copy()
+            large_coords = np.column_stack(
+                [
+                    safe_numeric(large_pool["CenterX"]).to_numpy(dtype=float),
+                    safe_numeric(large_pool["CenterY"]).to_numpy(dtype=float),
+                    safe_numeric(large_pool["CenterTime"]).to_numpy(dtype=float)
+                    * time_scale,
+                ]
+            )
+            valid_large = np.isfinite(large_coords).all(axis=1)
+            large_pool = large_pool.iloc[
+                np.flatnonzero(valid_large)
+            ].reset_index(drop=True)
+            large_coords = large_coords[valid_large]
+            large_tree = (
+                cKDTree(large_coords)
+                if large_influence_enabled and len(large_coords)
+                else None
+            )
             occupied = patch_df[patch_df["LayerGroup"].astype(str).eq(str(layer))].copy()
             occupied_coords = np.column_stack(
                 [
@@ -917,12 +1230,39 @@ def build_seismic_guided_density_patches(
             )
             occupied_coords = occupied_coords[np.isfinite(occupied_coords).all(axis=1)]
             occupied_tree = cKDTree(occupied_coords)
-            for _, event in well_controls.sort_values("TIME").iterrows():
-                event_attrs = sampler.sample_points(
-                    pd.DataFrame(
-                        [{"X": event["X"], "Y": event["Y"], "TIME": event["TIME"]}]
+            for _, event in event_controls.iterrows():
+                local_reference = reference_controls.copy()
+                local_reference["_time_distance"] = (
+                    safe_numeric(local_reference["TIME"])
+                    .sub(float(event["TIME"]))
+                    .abs()
+                )
+                local_reference = local_reference[
+                    local_reference["_time_distance"].le(reference_time_radius)
+                ].nsmallest(
+                    max(reference_limit, 1),
+                    "_time_distance",
+                )
+                if local_reference.empty:
+                    local_reference = reference_controls.nsmallest(
+                        max(reference_limit, 1),
+                        "TIME",
                     )
-                ).iloc[0]
+                reference_positions = reference_controls.index.get_indexer(
+                    local_reference.index
+                )
+                if (reference_positions < 0).any():
+                    reference_positions = np.arange(
+                        min(reference_limit, len(reference_attributes))
+                    )
+                local_reference_attrs = reference_attributes.iloc[
+                    reference_positions
+                ].copy()
+                is_imaging_anchor = int(
+                    safe_numeric(pd.Series([event.get("IsImagingGroundTruth", 0)]))
+                    .fillna(0)
+                    .iloc[0]
+                ) == 1
                 for band_index, (ring_min, ring_max) in enumerate(bands):
                     if len(patch_rows) >= max_total:
                         break
@@ -1026,25 +1366,25 @@ def build_seismic_guided_density_patches(
                         candidate_df[["X", "Y", "TIME"]]
                     )
                     attribute_columns = list(SEISMIC_ATTRIBUTE_COLUMNS.values())
-                    all_attribute_values = candidate_attrs.copy()
-                    all_attribute_values.loc[len(all_attribute_values)] = [
-                        event_attrs.get(column, np.nan)
-                        for column in attribute_columns
-                    ]
                     distance_sq = np.zeros(len(candidate_df), dtype=float)
                     total_weight = 0.0
                     for attribute_name, column in SEISMIC_ATTRIBUTE_COLUMNS.items():
-                        values = safe_numeric(all_attribute_values[column]).to_numpy(dtype=float)
+                        reference_values = safe_numeric(
+                            local_reference_attrs[column]
+                        ).dropna().to_numpy(dtype=float)
+                        values = safe_numeric(
+                            candidate_attrs[column]
+                        ).to_numpy(dtype=float)
+                        if not len(reference_values):
+                            continue
                         normalized_scale = _robust_normalization_scale(
-                            values,
+                            reference_values,
                             attribute_floors.get(attribute_name, 1.0),
                         )
-                        reference_value = values[-1]
-                        if not np.isfinite(reference_value):
-                            reference_value = float(np.nanmedian(values[:-1])) if np.isfinite(values[:-1]).any() else 0.0
+                        reference_value = float(np.nanmedian(reference_values))
                         weight = attribute_weights.get(attribute_name, 1.0)
                         distance_sq += weight * np.square(
-                            (values[:-1] - reference_value) / normalized_scale
+                            (values - reference_value) / normalized_scale
                         )
                         total_weight += weight
                     candidate_df["SeismicAttributeDistance"] = np.sqrt(
@@ -1052,6 +1392,15 @@ def build_seismic_guided_density_patches(
                     )
                     candidate_df["SeismicSimilarity"] = np.exp(
                         -0.5 * candidate_df["SeismicAttributeDistance"].to_numpy(dtype=float)
+                    )
+                    candidate_df["SeismicReferenceControlCount"] = int(
+                        len(local_reference)
+                    )
+                    candidate_df["SeismicReferenceControlIDs"] = "|".join(
+                        local_reference["WellControlSampleID"].astype(str).tolist()
+                    )
+                    candidate_df["SeismicReferenceTimeRadiusMs"] = float(
+                        reference_time_radius
                     )
                     for column in attribute_columns:
                         candidate_df[column] = candidate_attrs[column].to_numpy(dtype=float)
@@ -1064,12 +1413,133 @@ def build_seismic_guided_density_patches(
                         candidate_df["SeismicSimilarity"] < minimum_similarity,
                         "RejectionReason",
                     ] = "below_minimum_similarity"
+                    candidate_df["ContinuousRadialWeight"] = [
+                        step8_match_density.continuous_influence_weight(
+                            float(distance),
+                            0.0,
+                            radial_scale_m=continuous_radial_scale_m,
+                            radial_power=continuous_radial_power,
+                            time_scale_ms=continuous_time_scale_ms,
+                            time_power=continuous_time_power,
+                            minimum_weight=continuous_minimum_weight,
+                        )
+                        for distance in candidate_df["RadialDistanceM"]
+                    ]
+                    candidate_df["ContinuousTimeWeight"] = [
+                        step8_match_density.continuous_influence_weight(
+                            0.0,
+                            float(time_offset),
+                            radial_scale_m=continuous_radial_scale_m,
+                            radial_power=continuous_radial_power,
+                            time_scale_ms=continuous_time_scale_ms,
+                            time_power=continuous_time_power,
+                            minimum_weight=continuous_minimum_weight,
+                        )
+                        for time_offset in candidate_df[
+                            "TimeOffsetFromControlMs"
+                        ]
+                    ]
+                    candidate_df["ContinuousInfluenceWeight"] = (
+                        candidate_df["ContinuousRadialWeight"].to_numpy(
+                            dtype=float
+                        )
+                        * candidate_df["ContinuousTimeWeight"].to_numpy(
+                            dtype=float
+                        )
+                    )
+                    candidate_df.loc[
+                        candidate_df["ContinuousInfluenceWeight"].le(0.0),
+                        "RejectionReason",
+                    ] = "below_continuous_influence_cutoff"
                     candidate_coords = np.column_stack(
                         [
                             candidate_df["X"].to_numpy(dtype=float),
                             candidate_df["Y"].to_numpy(dtype=float),
                             candidate_df["TIME"].to_numpy(dtype=float) * time_scale,
                         ]
+                    )
+                    if large_tree is not None and len(large_coords):
+                        _, large_positions = large_tree.query(
+                            candidate_coords,
+                            k=1,
+                        )
+                        large_positions = np.asarray(
+                            large_positions,
+                            dtype=int,
+                        )
+                        nearest_large = large_pool.iloc[
+                            large_positions
+                        ].reset_index(drop=True)
+                        large_xy_distance = np.hypot(
+                            candidate_df["X"].to_numpy(dtype=float)
+                            - safe_numeric(nearest_large["CenterX"])
+                            .to_numpy(dtype=float),
+                            candidate_df["Y"].to_numpy(dtype=float)
+                            - safe_numeric(nearest_large["CenterY"])
+                            .to_numpy(dtype=float),
+                        )
+                        large_time_distance = np.abs(
+                            candidate_df["TIME"].to_numpy(dtype=float)
+                            - safe_numeric(nearest_large["CenterTime"])
+                            .to_numpy(dtype=float)
+                        )
+                        large_influence = np.exp(
+                            -0.5
+                            * np.square(
+                                large_xy_distance / large_xy_radius
+                            )
+                            -0.5
+                            * np.square(
+                                large_time_distance / large_time_radius
+                            )
+                        )
+                        large_influence[
+                            (large_xy_distance > large_xy_radius)
+                            | (large_time_distance > large_time_radius)
+                        ] = 0.0
+                        candidate_df["LargeFractureDistanceM"] = (
+                            large_xy_distance
+                        )
+                        candidate_df["LargeFractureTimeDistanceMs"] = (
+                            large_time_distance
+                        )
+                        candidate_df["LargeFractureInfluence"] = (
+                            large_influence
+                        )
+                        candidate_df["LargeFractureReferencePatchID"] = (
+                            nearest_large["PatchID"].astype(str).to_numpy()
+                        )
+                        candidate_df["LargeFractureReferenceAzimuthDeg"] = (
+                            safe_numeric(
+                                nearest_large.get(
+                                    "DipAzimuthDeg",
+                                    nearest_large["AzimuthDeg"],
+                                )
+                            ).to_numpy(dtype=float)
+                        )
+                        candidate_df["LargeFractureReferenceDipDeg"] = (
+                            safe_numeric(nearest_large["DipDeg"])
+                            .to_numpy(dtype=float)
+                        )
+                    else:
+                        candidate_df["LargeFractureDistanceM"] = np.nan
+                        candidate_df["LargeFractureTimeDistanceMs"] = np.nan
+                        candidate_df["LargeFractureInfluence"] = 0.0
+                        candidate_df["LargeFractureReferencePatchID"] = ""
+                        candidate_df["LargeFractureReferenceAzimuthDeg"] = np.nan
+                        candidate_df["LargeFractureReferenceDipDeg"] = np.nan
+                    candidate_df["SeismicDensityCandidateScore"] = (
+                        candidate_df["SeismicSimilarity"].to_numpy(dtype=float)
+                        * (
+                            1.0
+                            + large_score_weight
+                            * candidate_df[
+                                "LargeFractureInfluence"
+                            ].to_numpy(dtype=float)
+                        )
+                        * candidate_df[
+                            "ContinuousInfluenceWeight"
+                        ].to_numpy(dtype=float)
                     )
                     nearest_distances, _ = occupied_tree.query(
                         candidate_coords,
@@ -1097,7 +1567,10 @@ def build_seismic_guided_density_patches(
                             )
                         continue
                     selected = eligible.sort_values(
-                        ["SeismicSimilarity", "NearestExisting3DDistanceM"],
+                        [
+                            "SeismicDensityCandidateScore",
+                            "NearestExisting3DDistanceM",
+                        ],
                         ascending=[False, False],
                     ).iloc[0]
                     template = selected["_template"]
@@ -1112,6 +1585,50 @@ def build_seismic_guided_density_patches(
                     row["CenterX"] = float(selected["X"])
                     row["CenterY"] = float(selected["Y"])
                     row["CenterTime"] = float(selected["TIME"])
+                    current_azimuth = float(
+                        row.get("DipAzimuthDeg", np.nan)
+                    )
+                    if not np.isfinite(current_azimuth):
+                        current_azimuth = float(
+                            row.get("AzimuthDeg", 0.0)
+                        ) + 90.0
+                    current_dip = float(row.get("DipDeg", 60.0))
+                    large_reference_azimuth = float(
+                        selected["LargeFractureReferenceAzimuthDeg"]
+                    )
+                    large_reference_dip = float(
+                        selected["LargeFractureReferenceDipDeg"]
+                    )
+                    large_influence = float(
+                        selected["LargeFractureInfluence"]
+                    )
+                    large_orientation_weight = (
+                        large_orientation_max_weight * large_influence
+                    )
+                    if (
+                        np.isfinite(large_reference_azimuth)
+                        and np.isfinite(large_reference_dip)
+                        and large_orientation_weight > 0.0
+                    ):
+                        azimuth_delta = (
+                            large_reference_azimuth
+                            - current_azimuth
+                            + 180.0
+                        ) % 360.0 - 180.0
+                        current_azimuth = (
+                            current_azimuth
+                            + large_orientation_weight * azimuth_delta
+                        ) % 360.0
+                        current_dip = (
+                            (1.0 - large_orientation_weight) * current_dip
+                            + large_orientation_weight
+                            * large_reference_dip
+                        )
+                    row["DipAzimuthDeg"] = current_azimuth % 360.0
+                    row["AzimuthDeg"] = (current_azimuth - 90.0) % 180.0
+                    row["DipDeg"] = float(np.clip(current_dip, 1.0, 89.0))
+                    row["FractureScale"] = "small"
+                    row["FractureScaleCode"] = 1
                     row["LengthM"] = float(template["LengthM"]) * size_multiplier
                     row["HeightTimeMs"] = float(template["HeightTimeMs"]) * height_multiplier
                     row["SourceDensity"] = float(template.get("SourceDensity", 0.5)) * (
@@ -1119,9 +1636,17 @@ def build_seismic_guided_density_patches(
                     )
                     row["CorrectionAction"] = "add_density_compensation_patch"
                     row["CorrectionReason"] = "seismic_similarity_guided_3d_density"
-                    row["SourceType"] = "seismic_guided_conventional_density"
+                    row["SourceType"] = (
+                        "seismic_guided_imaging_density"
+                        if is_imaging_anchor
+                        else "seismic_guided_conventional_density"
+                    )
                     row["GenerationStage"] = "step8_seismic_guided_density"
-                    row["ControlSource"] = "seismic_guided_conventional_prediction"
+                    row["ControlSource"] = (
+                        "seismic_guided_imaging_density"
+                        if is_imaging_anchor
+                        else "seismic_guided_conventional_prediction"
+                    )
                     row["ControlX"] = float(event["X"])
                     row["ControlY"] = float(event["Y"])
                     row["ControlTime"] = float(event["TIME"])
@@ -1146,14 +1671,53 @@ def build_seismic_guided_density_patches(
                     row["SeismicGuidedDensity"] = 1
                     row["SeismicSimilarity"] = float(selected["SeismicSimilarity"])
                     row["SeismicAttributeDistance"] = float(selected["SeismicAttributeDistance"])
+                    row["SeismicDensityCandidateScore"] = float(
+                        selected["SeismicDensityCandidateScore"]
+                    )
+                    row["ContinuousRadialWeight"] = float(
+                        selected["ContinuousRadialWeight"]
+                    )
+                    row["ContinuousTimeWeight"] = float(
+                        selected["ContinuousTimeWeight"]
+                    )
+                    row["ContinuousInfluenceWeight"] = float(
+                        selected["ContinuousInfluenceWeight"]
+                    )
                     row["SeismicAntTrack"] = float(selected["SeismicAntTrack"])
                     row["SeismicCoherence"] = float(selected["SeismicCoherence"])
                     row["SeismicCurvatureMax"] = float(selected["SeismicCurvatureMax"])
                     row["SeismicReferenceControlID"] = str(event["WellControlSampleID"])
+                    row["SeismicReferenceControlCount"] = int(
+                        selected["SeismicReferenceControlCount"]
+                    )
+                    row["SeismicReferenceControlIDs"] = str(
+                        selected["SeismicReferenceControlIDs"]
+                    )
+                    row["SeismicReferenceTimeRadiusMs"] = float(
+                        selected["SeismicReferenceTimeRadiusMs"]
+                    )
                     row["SeismicCandidateBand"] = str(selected["RadialBandLabel"])
+                    row["RadialDistanceM"] = float(
+                        selected["RadialDistanceM"]
+                    )
                     row["SeismicTemplatePatchID"] = str(selected["TemplatePatchID"])
                     row["TimeOffsetFromControlMs"] = float(selected["TimeOffsetFromControlMs"])
                     row["Minimum3DSeparationM"] = float(selected["NearestExisting3DDistanceM"])
+                    row["LargeFractureInfluence"] = float(
+                        selected["LargeFractureInfluence"]
+                    )
+                    row["LargeFractureDistanceM"] = float(
+                        selected["LargeFractureDistanceM"]
+                    )
+                    row["LargeFractureTimeDistanceMs"] = float(
+                        selected["LargeFractureTimeDistanceMs"]
+                    )
+                    row["LargeFractureReferencePatchID"] = str(
+                        selected["LargeFractureReferencePatchID"]
+                    )
+                    row["LargeFractureOrientationWeight"] = float(
+                        large_orientation_weight
+                    )
                     row.update(update_layer_window_from_surfaces(row, surface_lookup))
                     if int(row.get("HorizonCenterInside", 0)) != 1:
                         selected["RejectionReason"] = "outside_local_layer_window"
@@ -1218,7 +1782,9 @@ def build_seismic_guided_density_patches(
         "enabled": True,
         "status": "applied" if not patch_output.empty else "no_selected_candidates",
         "control_well_names": sorted(well_names),
+        "control_sources": sorted(source_names),
         "control_event_count": int(len(controls)),
+        "processed_control_event_count": int(processed_event_count),
         "candidate_count": int(len(audit_output)),
         "created_patch_count": int(len(patch_output)),
         "created_patch_count_by_well": {
@@ -1237,9 +1803,37 @@ def build_seismic_guided_density_patches(
             str(key): int(value)
             for key, value in patch_output.get("SeismicCandidateBand", pd.Series(dtype=str)).value_counts().sort_index().items()
         },
+        "created_patch_count_by_source_type": {
+            str(key): int(value)
+            for key, value in patch_output.get("SourceType", pd.Series(dtype=str)).value_counts().sort_index().items()
+        },
         "seismic_similarity_min": float(selected_audit["SeismicSimilarity"].min()) if not selected_audit.empty else None,
         "seismic_similarity_median": float(selected_audit["SeismicSimilarity"].median()) if not selected_audit.empty else None,
         "seismic_similarity_max": float(selected_audit["SeismicSimilarity"].max()) if not selected_audit.empty else None,
+        "large_fracture_influence_mean": float(
+            safe_numeric(
+                patch_output.get(
+                    "LargeFractureInfluence",
+                    pd.Series(dtype=float),
+                )
+            ).fillna(0.0).mean()
+        ) if not patch_output.empty else None,
+        "large_fracture_influenced_patch_count": int(
+            safe_numeric(
+                patch_output.get(
+                    "LargeFractureInfluence",
+                    pd.Series(dtype=float),
+                )
+            ).fillna(0.0).gt(0.0).sum()
+        ) if not patch_output.empty else 0,
+        "continuous_influence_weight_mean": float(
+            safe_numeric(
+                patch_output.get(
+                    "ContinuousInfluenceWeight",
+                    pd.Series(dtype=float),
+                )
+            ).fillna(0.0).mean()
+        ) if not patch_output.empty else None,
         "minimum_abs_center_time_offset_ms": float(selected_audit["TimeOffsetFromControlMs"].abs().min()) if not selected_audit.empty else None,
         "minimum_selected_3d_separation_m": float(selected_audit["NearestExisting3DDistanceM"].min()) if not selected_audit.empty else None,
         "identical_center_count": identical_center_count,
@@ -1255,8 +1849,24 @@ def build_seismic_guided_density_patches(
             "minimum_template_dip_deg": min_dip,
             "minimum_abs_time_offset_ms": min_time_offset,
             "minimum_3d_separation_m": min_separation,
+            "reference_time_radius_ms": reference_time_radius,
+            "reference_max_controls": reference_limit,
             "time_scale_m_per_ms": time_scale,
             "attribute_weights": attribute_weights,
+            "large_fracture_influence": {
+                "enabled": large_influence_enabled,
+                "xy_radius_m": large_xy_radius,
+                "time_radius_ms": large_time_radius,
+                "score_weight": large_score_weight,
+                "orientation_max_weight": large_orientation_max_weight,
+            },
+            "continuous_influence_decay": {
+                "radial_scale_m": continuous_radial_scale_m,
+                "radial_power": continuous_radial_power,
+                "time_scale_ms": continuous_time_scale_ms,
+                "time_power": continuous_time_power,
+                "minimum_weight": continuous_minimum_weight,
+            },
             "trace_mapping_npz": str(mapping_path),
             "volume_paths": {key: str(value) for key, value in volume_paths.items()},
         },
@@ -2470,6 +3080,33 @@ def build_summary(
         "macro_distribution_preserved": bool(all(item["absolute_share_difference"] <= 0.05 for item in macro.values())),
         "far_field_preserved": bool(changed_fraction <= 0.15),
         "audit_rows_match_control_points": bool(len(audit_df) == len(control_df)),
+        "single_control_source_per_well_layer": bool(
+            control_df.groupby(["WellName", "LayerGroup"], dropna=False)[
+                "ControlSource"
+            ].nunique().le(1).all()
+        ),
+        "all_valid_imaging_controls_selected": bool(
+            not config.get("imaging_match_keep_all_valid", False)
+            or safe_numeric(
+                control_df.get(
+                    "ImagingMatchSelected",
+                    pd.Series(0, index=control_df.index),
+                )
+            ).fillna(0).astype(int).eq(1)[
+                safe_numeric(
+                    control_df.get(
+                        "IsImagingGroundTruth",
+                        pd.Series(0, index=control_df.index),
+                    )
+                ).fillna(0).astype(int).eq(1)
+            ].all()
+        ),
+        "non_small_geometry_locked": bool(
+            config.get("_non_small_geometry_lock_summary", {}).get(
+                "status"
+            )
+            == "pass"
+        ),
         "layers_limited_to_sha3_sha4": bool(set(corrected_df["LayerGroup"].dropna().astype(str)).issubset(set(ALLOWED_LAYERS))),
         "centers_within_layer_windows": centers_within_layer_windows,
         "orientation_fields_complete": bool(corrected_df[["AzimuthDeg", "DipDeg"]].notna().all().all()),
@@ -2537,6 +3174,9 @@ def build_summary(
             "well_control_center_offset_max_m": max_allowed_offset,
             "step3_imaging_gt_enabled": bool(config.get("step3_imaging_group_csvs")),
             "replace_step4_inside_step3_imaging_windows": bool(config.get("replace_step4_inside_step3_imaging_windows", True)),
+            "imaging_source_priority": dict(
+                config.get("_imaging_source_priority_summary", {})
+            ),
             "well_control_size": dict(config.get("well_control_size", {})),
             "force_well_control_small_scale": bool(config.get("force_well_control_small_scale", False)),
             "well_control_match_scales": list(config.get("well_control_match_scales", [])),
@@ -2612,6 +3252,9 @@ def build_summary(
             "surface_order_repaired_patch_count": layer_window_surface_order_repaired_count,
             "note": "Only patches with non-null CenterTime/TimeWindowMin/TimeWindowMax are checked.",
         },
+        "non_small_geometry_lock": dict(
+            config.get("_non_small_geometry_lock_summary", {})
+        ),
         "checks": checks,
     }
 
@@ -2687,15 +3330,12 @@ def main() -> int:
         if not path.exists():
             raise FileNotFoundError(f"step3_imaging_group_csvs entry does not exist: {path}")
     if step3_group_paths:
-        step3_well_name = str(config.get("step3_imaging_well_name", "车页1导眼"))
         step3_control_df = load_step3_imaging_controls(
             paths=step3_group_paths,
-            well_name=step3_well_name,
             target_block=dict(config["target_block"]),
         )
         step3_windows = load_step3_imaging_time_windows(
             paths=step3_group_paths,
-            well_name=step3_well_name,
             target_block=dict(config["target_block"]),
         )
         control_df = merge_step3_imaging_controls(
@@ -2785,6 +3425,17 @@ def main() -> int:
             control_df.get("ImagingMatchSelected", pd.Series(0, index=control_df.index))
         ).fillna(0).astype(int).eq(1)
     ].copy()
+    radial_excluded_wells = {
+        str(value)
+        for value in config.get("density_compensation_exclude_wells", [])
+    }
+    radial_control_count_before_exclusion = int(len(selected_imaging_controls))
+    if radial_excluded_wells:
+        selected_imaging_controls = selected_imaging_controls[
+            ~selected_imaging_controls["WellName"].astype(str).isin(
+                radial_excluded_wells
+            )
+        ].copy()
     density_requests_df, density_ring_summary_df, density_compensation_summary = (
         step8_match_density.build_radial_density_compensation_requests(
             patches=corrected_df,
@@ -2806,6 +3457,15 @@ def main() -> int:
             sort=False,
         )
     density_compensation_summary["created_patch_count"] = int(len(density_patches_df))
+    density_compensation_summary["control_count_before_well_exclusion"] = (
+        radial_control_count_before_exclusion
+    )
+    density_compensation_summary["excluded_wells"] = sorted(
+        radial_excluded_wells
+    )
+    density_compensation_summary["control_count_after_well_exclusion"] = int(
+        len(selected_imaging_controls)
+    )
     config["_radial_density_compensation_summary"] = density_compensation_summary
     corrected_df, final_horizon_qc = enforce_final_center_horizon_contract(corrected_df, surface_lookup)
     after_dist = nearest_patch_distances(corrected_df, control_df, time_scale=time_scale)
@@ -2824,6 +3484,13 @@ def main() -> int:
         use_dip_geometry=use_dip_geometry,
         geometry_time_scale_m_per_ms=geometry_time_scale,
         preserve_existing_vertices=bool(config.get("preserve_existing_vertices", False)),
+    )
+    corrected_df, non_small_geometry_lock_summary = lock_non_small_geometry(
+        initial_df,
+        corrected_df,
+    )
+    config["_non_small_geometry_lock_summary"] = (
+        non_small_geometry_lock_summary
     )
     final_horizon_qc["vertex_geometry"] = vertex_horizon_qc
     corrected_df.to_csv(paths["corrected_csv"], index=False, encoding="utf-8-sig")
@@ -2933,7 +3600,7 @@ def main() -> int:
     summary.setdefault("checks", {})["seismic_guided_density_is_steep"] = bool(
         summary["seismic_guided_densification"].get("horizontal_like_patch_count", 0) == 0
     )
-    summary.setdefault("checks", {})["imaging_match_ratio_within_85_90"] = bool(
+    summary.setdefault("checks", {})["imaging_match_geometry_ratio_within_contract"] = bool(
         imaging_match_summary["geometry_match_ratio_within_required_interval"]
     )
     summary.setdefault("checks", {})["imaging_orientation_histogram_preserved"] = bool(

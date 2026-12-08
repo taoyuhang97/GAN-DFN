@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""砂砾岩车页1导眼：将 Step3 真实裂缝与 DFN 预测拆成独立剖面图。
+"""砂砾岩成像井：将 Step3 真实裂缝与 DFN 预测拆成独立剖面图。
 
 支持在当前 Step8 DFN 上生成井周局部对比剖面：
 
 * 地震波形+正振幅变面积背景；
-* T4-T7层位、车页1导眼井轨迹；
+* T4-T7层位和目标井井轨迹；
 * 局部范围、道数和时间抽稀由配置控制；
 * 两张图使用完全相同的剖面几何和坐标范围。
 
@@ -142,6 +142,8 @@ def parser() -> argparse.ArgumentParser:
         "--disable-well-orientation-calibration",
         action="store_true",
     )
+    p.add_argument("--well-name")
+    p.add_argument("--imaging-group-csv", type=Path, action="append")
     return p
 
 
@@ -385,15 +387,30 @@ def build_csv_orientation_context(
     for column in columns:
         if column not in {"LayerGroup", "FractureScale"}:
             frame[column] = pd.to_numeric(frame[column], errors="coerce")
+    track = (
+        geometry.well_df[["X", "Y", "TIME"]]
+        .apply(pd.to_numeric, errors="coerce")
+        .dropna()
+        .sort_values("TIME")
+        .drop_duplicates("TIME")
+    )
+    center_time = frame["CenterTime"].to_numpy(dtype=float)
+    track_time = track["TIME"].to_numpy(dtype=float)
+    target_x = np.interp(center_time, track_time, track["X"].to_numpy(dtype=float))
+    target_y = np.interp(center_time, track_time, track["Y"].to_numpy(dtype=float))
+    selected_well_distance = np.hypot(
+        frame["CenterX"].to_numpy(dtype=float) - target_x,
+        frame["CenterY"].to_numpy(dtype=float) - target_y,
+    )
+    frame["SelectedWellDistanceM"] = selected_well_distance
     frame = frame[
         frame["CenterTime"].between(
             float(geometry.summary["display_time_min"]),
             float(geometry.summary["display_time_max"]),
         )
-        & frame.get(
-            "NearestTrajectoryDistance",
-            pd.Series(0.0, index=frame.index),
-        ).le(float(config.get("local_dfn_half_width_m", 200.0)))
+        & frame["SelectedWellDistanceM"].le(
+            float(config.get("local_dfn_half_width_m", 200.0))
+        )
     ].copy()
     group_paths = [
         Path(str(value)).resolve()
@@ -719,30 +736,37 @@ def render_projection(
     geometry,
     limit: float,
     drawer: Callable[[Any, str], dict[str, int]],
+    well_label: str,
+    output_filename: str | None = None,
+    product_title_override: str | None = None,
 ) -> tuple[Path, int, dict[str, int]]:
     if kind == "imaging":
         filename = (
             f"01_local200m_seisamp_wiggle_imaging_only_"
             f"{projection.lower()}_t4_t7.png"
         )
-        product_title = "车页1导眼：仅Step3真实成像裂缝"
+        product_title = f"{well_label}：仅Step3真实成像裂缝"
         title_suffix = " | 仅真实裂缝"
     elif kind == "dfn":
         filename = (
             f"02_local200m_seisamp_wiggle_dfn_only_"
             f"{projection.lower()}_t4_t7.png"
         )
-        product_title = "车页1导眼：仅DFN预测裂缝"
+        product_title = f"{well_label}：仅DFN预测裂缝"
         title_suffix = " | 仅DFN裂缝"
     elif kind == "overlay":
         filename = (
             f"03_local200m_fusion_df_and_imaging_"
             f"{projection.lower()}_t4_t7.png"
         )
-        product_title = "车页1导眼：井周200 m多尺度DFN与真实成像裂缝"
+        product_title = f"{well_label}：井周200 m多尺度DFN与真实成像裂缝"
         title_suffix = " | 多尺度DFN+真实成像"
     else:
         raise ValueError(f"unsupported kind: {kind}")
+    if output_filename is not None:
+        filename = output_filename
+    if product_title_override is not None:
+        product_title = product_title_override
     output_path = output_dir / filename
     captured: dict[str, int] = {}
 
@@ -767,6 +791,8 @@ def render_projection(
 def main() -> int:
     args = parser().parse_args()
     config = read_json(args.config.resolve())
+    if args.well_name:
+        config["well_name"] = str(args.well_name)
     if args.dfn_patch_csv:
         config["dfn_patch_csv"] = str(args.dfn_patch_csv.resolve())
     if args.input_vtk:
@@ -777,6 +803,10 @@ def main() -> int:
         config["local_small_projection_half_width_m"] = float(args.local_axis_radius_m)
     if args.disable_well_orientation_calibration:
         config["well_orientation_calibration_enabled"] = False
+    if args.imaging_group_csv:
+        config["step3_imaging_group_csvs"] = [
+            str(path.resolve()) for path in args.imaging_group_csv
+        ]
     reference = read_json(args.reference_summary.resolve())
     output_dir = args.output_dir.resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -967,6 +997,7 @@ def main() -> int:
                 ppt_geometry,
                 limit,
                 drawers[kind],
+                local.well_name,
             )
             images.append(
                 {
@@ -980,57 +1011,76 @@ def main() -> int:
             )
             print(f"[split-sections] {path.name}", flush=True)
 
-    yz_only_path = (
-        output_dir
-        / "04_local200m_yz_seisamp_wiggle_dfn_only_t4_t7.png"
-    )
-    yz_only_stats: dict[str, int] = {}
-
-    def capture_yz_only(ax, projection: str) -> dict[str, int]:
-        if projection != "YZ":
-            raise ValueError(f"unexpected projection for YZ-only figure: {projection}")
-        yz_only_stats.update(drawers["dfn"](ax, projection))
-        return dict(yz_only_stats)
-
-    yz_only_trace_count = plot_wiggle_variable_area(
-        sections["YZ"],
-        ppt_geometry,
-        yz_only_path,
-        limit,
-        title_suffix=" | 单独YZ小尺度DFN（成像井段约束产状）",
-        overlay_drawer=capture_yz_only,
-        scope_label="井周200 m",
-        product_title="车页1导眼：井周200 m YZ 小尺度DFN预测",
-        draw_well=False,
-    )
-    print(f"[split-sections] {yz_only_path.name}", flush=True)
-
-    yz_overlay_path = (
-        output_dir
-        / "05_local200m_yz_seisamp_wiggle_dfn_imaging_overlay_t4_t7.png"
-    )
-    yz_overlay_stats: dict[str, int] = {}
-
-    def capture_yz_overlay(ax, projection: str) -> dict[str, int]:
-        if projection != "YZ":
-            raise ValueError(
-                f"unexpected projection for YZ overlay figure: {projection}"
+    detail_dfn_images: list[dict[str, Any]] = []
+    detail_imaging_images: list[dict[str, Any]] = []
+    if not args.overlay_only:
+        for projection in ("XZ", "YZ"):
+            dfn_path, dfn_trace_count, dfn_overlay = render_projection(
+                output_dir,
+                "dfn",
+                projection,
+                sections[projection],
+                ppt_geometry,
+                limit,
+                drawers["dfn"],
+                local.well_name,
+                output_filename=(
+                    f"04_local200m_seisamp_wiggle_dfn_only_"
+                    f"{projection.lower()}_t4_t7.png"
+                ),
+                product_title_override=(
+                    f"{local.well_name}：井周200 m {projection} 仅DFN裂缝"
+                ),
             )
-        yz_overlay_stats.update(drawers["overlay"](ax, projection))
-        return dict(yz_overlay_stats)
+            detail_dfn_images.append(
+                {
+                    "kind": "dfn_detail",
+                    "projection": projection,
+                    "path": str(dfn_path),
+                    "section_shape": [
+                        int(value)
+                        for value in sections[projection].values.shape
+                    ],
+                    "wiggle_trace_count": int(dfn_trace_count),
+                    "overlay": dfn_overlay,
+                }
+            )
+            print(f"[split-sections] {dfn_path.name}", flush=True)
 
-    yz_overlay_trace_count = plot_wiggle_variable_area(
-        sections["YZ"],
-        ppt_geometry,
-        yz_overlay_path,
-        limit,
-        title_suffix=" | 单独YZ小尺度DFN与成像裂缝对比",
-        overlay_drawer=capture_yz_overlay,
-        scope_label="井周200 m",
-        product_title="车页1导眼：井周200 m YZ DFN与成像测井裂缝对比",
-        draw_well=False,
-    )
-    print(f"[split-sections] {yz_overlay_path.name}", flush=True)
+            imaging_path, imaging_trace_count, imaging_overlay = (
+                render_projection(
+                    output_dir,
+                    "imaging",
+                    projection,
+                    sections[projection],
+                    ppt_geometry,
+                    limit,
+                    drawers["imaging"],
+                    local.well_name,
+                    output_filename=(
+                        f"05_local200m_seisamp_wiggle_imaging_only_"
+                        f"{projection.lower()}_t4_t7.png"
+                    ),
+                    product_title_override=(
+                        f"{local.well_name}：井周200 m "
+                        f"{projection} 仅成像测井裂缝"
+                    ),
+                )
+            )
+            detail_imaging_images.append(
+                {
+                    "kind": "imaging_detail",
+                    "projection": projection,
+                    "path": str(imaging_path),
+                    "section_shape": [
+                        int(value)
+                        for value in sections[projection].values.shape
+                    ],
+                    "wiggle_trace_count": int(imaging_trace_count),
+                    "overlay": imaging_overlay,
+                }
+            )
+            print(f"[split-sections] {imaging_path.name}", flush=True)
 
     counts = {
         f"{row['kind']}_{row['projection']}": dict(row["overlay"])
@@ -1146,12 +1196,30 @@ def main() -> int:
                 ].get("scale_after", {"small": 1})
             )
         ),
-        "single_yz_output_exists": bool(yz_only_path.exists()),
-        "single_yz_has_dfn": bool(yz_only_stats.get("dfn_segment_count", 0) > 0),
-        "single_yz_overlay_exists": bool(yz_overlay_path.exists()),
-        "single_yz_overlay_has_dfn_and_imaging": bool(
-            yz_overlay_stats.get("dfn_segment_count", 0) > 0
-            and yz_overlay_stats.get("imaging_point_count", 0) > 0
+        "detail_dfn_outputs_exist": bool(
+            len(detail_dfn_images) == (0 if args.overlay_only else 2)
+            and all(Path(row["path"]).exists() for row in detail_dfn_images)
+        ),
+        "detail_dfn_has_dfn": bool(
+            all(
+                row["overlay"].get("dfn_segment_count", 0) > 0
+                for row in detail_dfn_images
+            )
+            if not args.overlay_only
+            else True
+        ),
+        "detail_imaging_outputs_exist": bool(
+            len(detail_imaging_images) == (0 if args.overlay_only else 2)
+            and all(Path(row["path"]).exists() for row in detail_imaging_images)
+        ),
+        "detail_imaging_has_only_imaging": bool(
+            all(
+                row["overlay"].get("dfn_segment_count", 0) == 0
+                and row["overlay"].get("imaging_point_count", 0) > 0
+                for row in detail_imaging_images
+            )
+            if not args.overlay_only
+            else True
         ),
         "local_conditioned_patch_export_exists": bool(
             Path(overlay_source["local_conditioned_patches"]["path"]).exists()
@@ -1163,7 +1231,7 @@ def main() -> int:
         "config": str(args.config.resolve()),
         "reference_summary": str(args.reference_summary.resolve()),
         "output_dir": str(output_dir),
-        "well_name": config.get("well_name", "车页1导眼"),
+        "well_name": local.well_name,
         "scope": "local_200m",
         "display_contract": {
             "background": "地震波形+正振幅变面积",
@@ -1204,23 +1272,8 @@ def main() -> int:
         },
         "intersection_layer": intersection_manifest,
         "overlay_source": overlay_source,
-        "single_projection_output": {
-            "projection": "YZ",
-            "path": str(yz_only_path),
-            "wiggle_trace_count": int(yz_only_trace_count),
-            "overlay": dict(yz_only_stats),
-            "content": "seismic_wiggle_background_plus_small_scale_dfn_prediction",
-        },
-        "single_projection_overlay_output": {
-            "projection": "YZ",
-            "path": str(yz_overlay_path),
-            "wiggle_trace_count": int(yz_overlay_trace_count),
-            "overlay": dict(yz_overlay_stats),
-            "content": (
-                "seismic_wiggle_background_plus_small_scale_dfn_"
-                "and_imaging_fractures"
-            ),
-        },
+        "detail_dfn_outputs": detail_dfn_images,
+        "detail_imaging_outputs": detail_imaging_images,
         "overlay_counts": counts,
         "comparison_statistics": comparison_statistics,
         "dfn_line_style_contract": {

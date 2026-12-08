@@ -216,6 +216,9 @@ def build_layer_features(
     layer_code: float,
     layer_name: str,
     normalization_contract: dict[str, Any],
+    *,
+    include_top: bool = True,
+    include_base: bool = True,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """按地层窗口构造特征矩阵（固定 9 列顺序，见 FEATURE_COLUMNS）。
 
@@ -228,7 +231,9 @@ def build_layer_features(
         for name, values in attributes.items()
     }
     attribute_finite = np.logical_and.reduce([np.isfinite(values) for values in scores.values()])
-    mask = valid[:, None] & (times >= top[:, None]) & (times <= base[:, None]) & attribute_finite
+    top_mask = times >= top[:, None] if include_top else times > top[:, None]
+    base_mask = times <= base[:, None] if include_base else times < base[:, None]
+    mask = valid[:, None] & top_mask & base_mask & attribute_finite
     row_idx, time_idx = np.where(mask)
     if row_idx.size == 0:
         return np.empty((0, len(FEATURE_COLUMNS)), dtype=np.float32), row_idx, time_idx
@@ -332,6 +337,14 @@ def main() -> int:
         )
     interval_ms = float(config.get("sample_interval_ms", 2.0))
     ext_window_ms = float(config.get("ext_window_ms", 50.0))
+    unified_window = dict(config.get("unified_window_extension", {}))
+    unified_window_enabled = bool(unified_window.get("enabled", False))
+    top_extension_ms = float(unified_window.get("top_extension_ms", 0.0))
+    bottom_extension_ms = float(
+        unified_window.get("bottom_extension_ms", ext_window_ms)
+    )
+    time_floor_ms = float(unified_window.get("time_floor_ms", 1800.0))
+    time_ceiling_ms = float(unified_window.get("time_ceiling_ms", 4800.0))
     density_cap = float(config.get("density_cap", 15.0))
 
     demo_grid_path = Path(config["demo_grid_csv"]).resolve()
@@ -375,6 +388,12 @@ def main() -> int:
     top = grid["TopTimeMs"].to_numpy(dtype=np.float64)
     mid = grid["MidTimeMs"].to_numpy(dtype=np.float64)
     base = grid["BaseTimeMs"].to_numpy(dtype=np.float64)
+    if unified_window_enabled:
+        top_v = np.maximum(top - top_extension_ms, time_floor_ms)
+        base_v = np.minimum(base + bottom_extension_ms, time_ceiling_ms)
+    else:
+        top_v = top.copy()
+        base_v = base + ext_window_ms
     horizon_order_valid = (np.isfinite(top) & np.isfinite(mid) & np.isfinite(base) & (top < mid) & (mid < base) & ((mid - top) >= min_thickness) & ((base - mid) >= min_thickness))
     # Defensive QC: any failed post-fill geometry remains invalid for prediction.
     grid.loc[~horizon_order_valid, "FilledSurfaceValid"] = False
@@ -382,10 +401,10 @@ def main() -> int:
     valid_mask = grid["FilledSurfaceValid"].to_numpy()
     if not valid_mask.any():
         raise RuntimeError("horizon contract contains no valid surfaces")
-    valid_top = grid.loc[valid_mask, "TopTimeMs"].to_numpy()
-    valid_base = grid.loc[valid_mask, "BaseTimeMs"].to_numpy()
-    axis_start = float(np.floor(valid_top.min() / interval_ms) * interval_ms)
-    axis_stop = float(np.ceil((valid_base + ext_window_ms).max() / interval_ms) * interval_ms)
+    valid_top_v = top_v[valid_mask]
+    valid_base_v = base_v[valid_mask]
+    axis_start = float(np.floor(valid_top_v.min() / interval_ms) * interval_ms)
+    axis_stop = float(np.ceil(valid_base_v.max() / interval_ms) * interval_ms)
     sample_axis = np.arange(axis_start, axis_stop + interval_ms * 0.5, interval_ms, dtype=np.float64)
     x_line_count = int(grid["IX"].max()) + 1
     block_x_lines = max(int(config.get("block_x_line_count", 20)), 1)
@@ -415,6 +434,12 @@ def main() -> int:
     stats_main = RunningStats()
     stats_ext = RunningStats()
     layer_total = {"上部复合层": 0, "太古界风化壳": 0}
+    semantic_layer_total = {
+        "上部复合层": 0,
+        "太古界风化壳": 0,
+        "上部补充层": 0,
+        "基底以下补充层": 0,
+    }
     layer_rel_stats: dict[str, dict[str, np.ndarray]] = {
         layer: {"count": np.zeros(4, dtype=np.int64), "sum": np.zeros(4, dtype=np.float64)}
         for layer in ("上部复合层", "太古界风化壳")
@@ -455,6 +480,9 @@ def main() -> int:
             output_handle.bin[segyio.BinField.Format] = 5
             part_trace_total = int(part_trace_count if part_mode else len(grid))
             window_codes = np.zeros((part_trace_total, len(sample_axis)), dtype=np.uint8)
+            semantic_layer_codes = np.zeros(
+                (part_trace_total, len(sample_axis)), dtype=np.uint8
+            )
             output_trace_idx = np.empty(part_trace_total, dtype=np.int64)
             output_x = np.empty(part_trace_total, dtype=np.float64)
             output_y = np.empty(part_trace_total, dtype=np.float64)
@@ -482,8 +510,17 @@ def main() -> int:
                 # 掩码/评分逻辑完全不变，数值与旧实现逐位一致（冒烟比对已确认）。
                 # ------------------------------------------------------------------
                 block_valid = block["FilledSurfaceValid"].fillna(0).astype(bool).to_numpy()
-                window_lo = block["TopTimeMs"].to_numpy(dtype=np.float64).copy()
-                window_hi = block["BaseTimeMs"].to_numpy(dtype=np.float64) + ext_window_ms
+                block_rows_position = block.index.to_numpy(dtype=np.int64)
+                if part_mode:
+                    global_block_positions = np.flatnonzero(
+                        grid["IX"].between(ix_start, ix_stop - 1)
+                    )
+                else:
+                    global_block_positions = block_rows_position
+                window_lo = top_v[global_block_positions].astype(np.float64, copy=True)
+                window_hi = base_v[global_block_positions].astype(
+                    np.float64, copy=True
+                )
                 window_lo[~block_valid] = np.nan
                 window_hi[~block_valid] = np.nan
                 sel_lo = np.searchsorted(sample_axis, window_lo, side="left")
@@ -511,10 +548,14 @@ def main() -> int:
                 window_sample_count += int(len(sel_times))
                 predicted = np.full((len(block), len(sample_axis)), np.nan, dtype=np.float32)
                 codes = np.zeros((len(block), len(sample_axis)), dtype=np.uint8)
+                semantic_codes = np.zeros(
+                    (len(block), len(sample_axis)), dtype=np.uint8
+                )
 
                 features, row_idx, time_idx = build_layer_features(
                     attr_arrays, sample_axis, block["TopTimeMs"].to_numpy(), block["MidTimeMs"].to_numpy(),
-                    block_valid, 1.0, "上部复合层", normalization_contract
+                    block_valid, 1.0, "上部复合层", normalization_contract,
+                    include_base=not unified_window_enabled,
                 )
                 if len(row_idx):
                     model_matrix = select_model_features(features, model_upper)
@@ -522,7 +563,9 @@ def main() -> int:
                     cond = model_upper["conditional_density_regressor"].predict(model_matrix)
                     predicted[row_idx, time_idx] = np.clip(prob * np.clip(cond, 0.0, cap), 0.0, cap)
                     codes[row_idx, time_idx] = 1
+                    semantic_codes[row_idx, time_idx] = 1
                     layer_total["上部复合层"] += int(len(row_idx))
+                    semantic_layer_total["上部复合层"] += int(len(row_idx))
                     _accumulate_relative_position(
                         layer_rel_stats["上部复合层"], sample_axis, row_idx, time_idx,
                         block["TopTimeMs"].to_numpy(), block["MidTimeMs"].to_numpy(),
@@ -539,7 +582,9 @@ def main() -> int:
                     cond = model_crust["conditional_density_regressor"].predict(model_matrix)
                     predicted[row_idx, time_idx] = np.clip(prob * np.clip(cond, 0.0, cap), 0.0, cap)
                     codes[row_idx, time_idx] = 1
+                    semantic_codes[row_idx, time_idx] = 2
                     layer_total["太古界风化壳"] += int(len(row_idx))
+                    semantic_layer_total["太古界风化壳"] += int(len(row_idx))
                     _accumulate_relative_position(
                         layer_rel_stats["太古界风化壳"], sample_axis, row_idx, time_idx,
                         block["MidTimeMs"].to_numpy(), block["BaseTimeMs"].to_numpy(),
@@ -550,18 +595,44 @@ def main() -> int:
                     attr_arrays,
                     sample_axis,
                     block["BaseTimeMs"].to_numpy(),
-                    block["BaseTimeMs"].to_numpy() + ext_window_ms,
+                    base_v[global_block_positions],
                     block_valid,
                     2.0,
                     "太古界风化壳",
                     normalization_contract,
+                    include_top=False,
                 )
                 if len(row_idx):
                     model_matrix = select_model_features(features, model_crust)
                     prob = model_crust["classifier"].predict_proba(model_matrix)[:, 1]
                     cond = model_crust["conditional_density_regressor"].predict(model_matrix)
                     predicted[row_idx, time_idx] = np.clip(prob * np.clip(cond, 0.0, cap), 0.0, cap)
-                    codes[row_idx, time_idx] = 2
+                    codes[row_idx, time_idx] = 1 if unified_window_enabled else 2
+                    semantic_codes[row_idx, time_idx] = 4
+                    semantic_layer_total["基底以下补充层"] += int(len(row_idx))
+
+                if unified_window_enabled:
+                    features, row_idx, time_idx = build_layer_features(
+                        attr_arrays,
+                        sample_axis,
+                        top_v[global_block_positions],
+                        block["TopTimeMs"].to_numpy(),
+                        block_valid,
+                        1.0,
+                        "上部复合层",
+                        normalization_contract,
+                        include_base=False,
+                    )
+                    if len(row_idx):
+                        model_matrix = select_model_features(features, model_upper)
+                        prob = model_upper["classifier"].predict_proba(model_matrix)[:, 1]
+                        cond = model_upper["conditional_density_regressor"].predict(model_matrix)
+                        predicted[row_idx, time_idx] = np.clip(
+                            prob * np.clip(cond, 0.0, cap), 0.0, cap
+                        )
+                        codes[row_idx, time_idx] = 1
+                        semantic_codes[row_idx, time_idx] = 3
+                        semantic_layer_total["上部补充层"] += int(len(row_idx))
 
                 stats_all.update(predicted)
                 stats_main.update(np.where(codes == 1, predicted, np.nan))
@@ -584,6 +655,7 @@ def main() -> int:
                     output_handle.header[output_cursor] = header
                     output_handle.trace[output_cursor] = predicted[local_index]
                     window_codes[output_cursor] = codes[local_index]
+                    semantic_layer_codes[output_cursor] = semantic_codes[local_index]
                     output_trace_idx[output_cursor] = source_index
                     output_x[output_cursor] = float(row["X"])
                     output_y[output_cursor] = float(row["Y"])
@@ -606,6 +678,12 @@ def main() -> int:
                         "UpperPredictionCount": int(layer_total["上部复合层"]),
                         "CrustPredictionCount": int(layer_total["太古界风化壳"]),
                         "Ext50PredictionCount": int((codes == 2).sum()),
+                        "UpperSupplementSampleCount": int(
+                            (semantic_codes == 3).sum()
+                        ),
+                        "BaseSupplementSampleCount": int(
+                            (semantic_codes == 4).sum()
+                        ),
                         "PredictionMean": float(np.nanmean(predicted)) if finite_count else np.nan,
                         "ElapsedSeconds": float(time.time() - run_started),
                     }
@@ -625,7 +703,12 @@ def main() -> int:
                     flush=True,
                 )
         partial_sgy.replace(output_sgy)
-        np.savez_compressed(window_npz, window_code=window_codes, sample_axis=sample_axis.astype(np.float32))
+        np.savez_compressed(
+            window_npz,
+            window_code=window_codes,
+            semantic_layer_code=semantic_layer_codes,
+            sample_axis=sample_axis.astype(np.float32),
+        )
         np.savez_compressed(
             trace_mapping_npz,
             trace_idx=output_trace_idx[:output_cursor],
@@ -645,9 +728,19 @@ def main() -> int:
     checks = {
         "full_grid_is_rectangular": len(grid) == (int(grid["IX"].max()) + 1) * (int(grid["IY"].max()) + 1),
         "sample_interval_is_2ms": abs(interval_ms - 2.0) < 1.0e-9,
-        "ext_window_is_50ms": abs(ext_window_ms - 50.0) < 1.0e-9,
+        "window_extension_configured": (
+            abs(bottom_extension_ms - 600.0) < 1.0e-9
+            and abs(top_extension_ms - 300.0) < 1.0e-9
+            if unified_window_enabled
+            else abs(ext_window_ms - 50.0) < 1.0e-9
+        ),
         "upper_and_crust_predictions_exist": all(count > 0 for count in layer_total.values()),
-        "ext50_predictions_exist": int((window_codes == 2).sum()) > 0,
+        "supplement_predictions_exist": (
+            semantic_layer_total["上部补充层"] > 0
+            and semantic_layer_total["基底以下补充层"] > 0
+            if unified_window_enabled
+            else int((window_codes == 2).sum()) > 0
+        ),
         "output_sgy_exists": output_sgy.exists(),
         "window_code_npz_exists": window_npz.exists(),
         "trace_mapping_npz_exists": trace_mapping_npz.exists(),
@@ -731,7 +824,21 @@ def main() -> int:
             "sample_count": int(len(sample_axis)),
         },
         "ext_window_ms": ext_window_ms,
+        "unified_window_extension": {
+            "enabled": unified_window_enabled,
+            "top_extension_ms": top_extension_ms,
+            "bottom_extension_ms": bottom_extension_ms,
+            "time_floor_ms": time_floor_ms,
+            "time_ceiling_ms": time_ceiling_ms,
+            "window_code_semantics": (
+                "1=unified continuous TopV-BaseV valid window; "
+                "semantic_layer_code carries 1/2/3/4"
+                if unified_window_enabled
+                else "1=main, 2=base extension"
+            ),
+        },
         "prediction_counts_by_layer": layer_total,
+        "prediction_counts_by_semantic_layer": semantic_layer_total,
         "ext50_sample_count": int((window_codes == 2).sum()),
         "density_stats": {
             "all": stats_all.summary(),

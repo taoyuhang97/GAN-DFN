@@ -1,0 +1,5 @@
+{
+  "_extends": "formal_mine_multiscale_flow_v1_seg1_density_balance_medium_count36000_v1.json",
+  "version": "formal_mine_multiscale_flow_v1_seg1_imaging_priority_v1",
+  "output_dir": "/home/tyh/projects/petroleum/code/GAN-DFN/优化阶段二/正式主线/output/formal_mine_multiscale_flow_v1_seg1/step8_well_correction_imaging_priority_v1"
+}

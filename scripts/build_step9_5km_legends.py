@@ -102,6 +102,8 @@ def parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="生成砂砾岩/太古界独立剖面图例")
     p.add_argument("--sand-output", type=Path)
     p.add_argument("--taigu-output", type=Path)
+    p.add_argument("--sand-well-label", default="车151HF井轨迹")
+    p.add_argument("--taigu-well-label", default="埕北古斜405井轨迹")
     return p
 
 
@@ -174,7 +176,7 @@ def section_legend_handles(
 def write_legends(
     output_dir: Path,
     layers: list[tuple[str, str]],
-    region: str,
+    well_label: str,
 ) -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
     font_path = resolve_chinese_font()
@@ -185,17 +187,11 @@ def write_legends(
     plt.rcParams["font.family"] = "sans-serif"
     plt.rcParams["font.sans-serif"] = [*font_names, "DejaVu Sans"]
     plt.rcParams["axes.unicode_minus"] = False
-    well_labels = {
-        "sand": "车页1导眼井轨迹",
-        "taigu": "埕北古斜405井轨迹",
-    }
-    if region not in well_labels:
-        raise ValueError(f"unsupported region: {region}")
     for filename, scales in LEGEND_SETS:
         handles = section_legend_handles(
             layers=layers,
             scales=scales,
-            well_label=well_labels[region],
+            well_label=well_label,
         )
         fig, ax = plt.subplots(figsize=(4.8, 4.2))
         ax.axis("off")
@@ -220,9 +216,17 @@ def write_legends(
 def main() -> int:
     args = parser().parse_args()
     if args.sand_output:
-        write_legends(args.sand_output.resolve(), SAND_LAYERS, "sand")
+        write_legends(
+            args.sand_output.resolve(),
+            SAND_LAYERS,
+            args.sand_well_label,
+        )
     if args.taigu_output:
-        write_legends(args.taigu_output.resolve(), TAIGU_LAYERS, "taigu")
+        write_legends(
+            args.taigu_output.resolve(),
+            TAIGU_LAYERS,
+            args.taigu_well_label,
+        )
     if not args.sand_output and not args.taigu_output:
         parser().error("至少指定 --sand-output 或 --taigu-output")
     return 0

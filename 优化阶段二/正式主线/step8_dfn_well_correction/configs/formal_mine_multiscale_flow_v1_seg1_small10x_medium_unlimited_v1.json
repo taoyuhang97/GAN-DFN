@@ -1,0 +1,8 @@
+{
+  "_extends": "/home/tyh/projects/petroleum/code/GAN-DFN/优化阶段二/正式主线/step8_dfn_well_correction/configs/formal_mine_multiscale_flow_v1_seg1_imaging_priority_v2_small_only.json",
+  "version": "formal_mine_multiscale_flow_v1_seg1_small10x_medium_unlimited_v1",
+  "initial_dfn_csv": "/home/tyh/projects/petroleum/code/GAN-DFN/优化阶段二/正式主线/output/formal_mine_multiscale_flow_v1_seg1/step7d_fused_small10x_medium_unlimited_v1/fused_multiscale_dfn_patches.csv",
+  "initial_dfn_vtk": "/home/tyh/projects/petroleum/code/GAN-DFN/优化阶段二/正式主线/output/formal_mine_multiscale_flow_v1_seg1/step7d_fused_small10x_medium_unlimited_v1/fused_multiscale_dfn_raw_time.vtk",
+  "initial_dfn_summary_json": "/home/tyh/projects/petroleum/code/GAN-DFN/优化阶段二/正式主线/output/formal_mine_multiscale_flow_v1_seg1/step7d_fused_small10x_medium_unlimited_v1/fused_multiscale_summary.json",
+  "output_dir": "/home/tyh/projects/petroleum/code/GAN-DFN/优化阶段二/正式主线/output/formal_mine_multiscale_flow_v1_seg1/step8_well_correction_small10x_medium_unlimited_v1"
+}

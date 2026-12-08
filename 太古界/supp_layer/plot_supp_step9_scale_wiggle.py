@@ -261,37 +261,45 @@ def load_dfn(config: dict[str, Any]) -> pd.DataFrame:
         "DipAzimuthDeg",
         "DipDeg",
     ]
-    available = set(pd.read_csv(
+    paths = [
         resolve_path(config["step8_patches_csv"]),
-        nrows=0,
-    ).columns)
-    usecols = list(columns)
-    if "Local200Replacement" in available:
-        usecols.append("Local200Replacement")
-    frame = pd.read_csv(
-        resolve_path(config["step8_patches_csv"]),
-        usecols=usecols,
-        low_memory=False,
-    )
-    for column in columns[2:]:
-        frame[column] = pd.to_numeric(frame[column], errors="coerce")
-    if "Local200Replacement" not in frame.columns:
-        frame["Local200Replacement"] = 0
-    frame["Local200Replacement"] = (
-        pd.to_numeric(frame["Local200Replacement"], errors="coerce").fillna(0)
-    )
-    frame = frame.dropna(
-        subset=[
-            "CenterX",
-            "CenterY",
-            "CenterTime",
-            "LengthM",
-            "DipAzimuthDeg",
-            "DipDeg",
-        ]
-    )
-    frame["LayerGroup"] = frame["LayerGroup"].replace(TAIGU_DISPLAY_LAYER_MAP)
-    return frame
+    ]
+    if config.get("additional_small_patches_csv"):
+        paths.append(resolve_path(config["additional_small_patches_csv"]))
+    frames = []
+    for path in paths:
+        available = set(pd.read_csv(path, nrows=0).columns)
+        usecols = list(columns)
+        if "Local200Replacement" in available:
+            usecols.append("Local200Replacement")
+        frame = pd.read_csv(
+            path,
+            usecols=usecols,
+            low_memory=False,
+        )
+        for column in columns[2:]:
+            frame[column] = pd.to_numeric(frame[column], errors="coerce")
+        if "Local200Replacement" not in frame.columns:
+            frame["Local200Replacement"] = 0
+        frame["Local200Replacement"] = (
+            pd.to_numeric(frame["Local200Replacement"], errors="coerce")
+            .fillna(0)
+        )
+        frame = frame.dropna(
+            subset=[
+                "CenterX",
+                "CenterY",
+                "CenterTime",
+                "LengthM",
+                "DipAzimuthDeg",
+                "DipDeg",
+            ]
+        )
+        frame["LayerGroup"] = frame["LayerGroup"].replace(
+            TAIGU_DISPLAY_LAYER_MAP
+        )
+        frames.append(frame)
+    return pd.concat(frames, ignore_index=True, sort=False)
 
 
 def select_for_plane(
@@ -507,6 +515,8 @@ def render_one(
     original,
     *,
     imaging_log: pd.DataFrame,
+    display_track: pd.DataFrame | None = None,
+    legacy_medium_large: pd.DataFrame | None = None,
 ) -> tuple[dict[str, Any], list[Line2D]]:
     separate_legend = bool(config.get("separate_legend", False))
     include_title = bool(config.get("include_title", True))
@@ -536,6 +546,32 @@ def render_one(
         scale: 0 for scale in scale_set.scales
     }
     counts_by_layer: dict[str, int] = {}
+    legacy_line_count = 0
+    if legacy_medium_large is not None and len(legacy_medium_large):
+        selected_legacy = legacy_medium_large[
+            legacy_medium_large["projection"].astype(str).eq(projection)
+            & legacy_medium_large["scale"].astype(str).str.lower().isin(
+                scale_set.scales
+            )
+        ]
+        for row in selected_legacy.itertuples(index=False):
+            legacy_line_count += 1
+            key = (str(row.layer), str(row.scale).lower())
+            line = np.asarray(
+                [
+                    [float(row.h1), float(row.z1)],
+                    [float(row.h2), float(row.z2)],
+                ],
+                dtype=float,
+            )
+            existing = dfn_by_layer_scale.get(key)
+            if existing is None or len(existing) == 0:
+                dfn_by_layer_scale[key] = line[None, :, :]
+            else:
+                dfn_by_layer_scale[key] = np.concatenate(
+                    [existing, line[None, :, :]],
+                    axis=0,
+                )
     for layer in TAIGU_LAYER_ORDER:
         if not any(key[0] == layer for key in dfn_by_layer_scale):
             continue
@@ -591,19 +627,43 @@ def render_one(
             label=style["label"],
         )
 
-    _, _, well_h = original.section_queries(track, times, coords, projection)
+    plot_track = display_track if display_track is not None else track
+    _, _, well_h = original.section_queries(
+        plot_track,
+        times,
+        coords,
+        projection,
+    )
     real_track = (
-        (times >= float(track["TIME"].min()))
-        & (times <= float(track["TIME"].max()))
+        (times >= float(plot_track["TIME"].min()))
+        & (times <= float(plot_track["TIME"].max()))
     )
     well_style = config["well_style"]
-    ax.plot(
-        well_h[real_track],
-        times[real_track],
-        color="#1A237E",
-        linewidth=2.5,
-        zorder=3.2,
+    track_times = plot_track["TIME"].to_numpy(dtype=np.float64)
+    gap_threshold_ms = float(config.get("well_track_gap_threshold_ms", 5.0))
+    run_starts = np.concatenate(
+        [[0], np.flatnonzero(np.diff(track_times) > gap_threshold_ms) + 1]
     )
+    run_stops = np.concatenate(
+        [run_starts[1:], [len(track_times)]]
+    )
+    for start, stop in zip(run_starts, run_stops):
+        if stop - start < 2:
+            continue
+        run_min = float(track_times[start])
+        run_max = float(track_times[stop - 1])
+        run_mask = (
+            real_track
+            & (times >= run_min - 1.0e-9)
+            & (times <= run_max + 1.0e-9)
+        )
+        ax.plot(
+            well_h[run_mask],
+            times[run_mask],
+            color="#1A237E",
+            linewidth=2.5,
+            zorder=3.2,
+        )
     well_handle = Line2D(
         [0],
         [0],
@@ -680,6 +740,7 @@ def render_one(
         "dfn_line_counts_by_scale": counts,
         "dfn_line_counts_by_layer": counts_by_layer,
         "fault_segment_count": int(fault_count),
+        "legacy_medium_large_line_count": int(legacy_line_count),
         "imaging_log_segment_count": int(imaging_log_count),
         "imaging_patch_count": 0,
         "imaging_point_count": 0,
@@ -708,6 +769,21 @@ def main() -> int:
     split.original_step9 = original
 
     track = original.load_track(config)
+    display_track = original.load_display_well_track(config, track)
+    legacy_value = config.get("legacy_medium_large_intersections_csv")
+    if legacy_value:
+        legacy_medium_large = pd.read_csv(
+            resolve_path(legacy_value),
+            encoding="utf-8-sig",
+            low_memory=False,
+        )
+        legacy_medium_large = legacy_medium_large[
+            legacy_medium_large["scale"].astype(str).str.lower().isin(
+                ("medium", "large")
+            )
+        ].copy()
+    else:
+        legacy_medium_large = None
     section_window_m = float(config.get("section_window_m", 0.0) or 0.0)
     section_window_km = section_window_m / 1000.0
     section_window_tag = f"{section_window_km:g}km"
@@ -908,6 +984,8 @@ def main() -> int:
                 config,
                 original,
                 imaging_log=imaging_log,
+                display_track=display_track,
+                legacy_medium_large=legacy_medium_large,
             )
         layer_manifest = {
             "directory": str(layer_dir),
@@ -945,6 +1023,8 @@ def main() -> int:
                 config,
                 original,
                 imaging_log=imaging_log,
+                display_track=display_track,
+                legacy_medium_large=legacy_medium_large,
             )
             images.append(
                 {
@@ -988,6 +1068,22 @@ def main() -> int:
             row["overlay"]["imaging_log_segment_count"] > 0
             for row in images
         ),
+        "display_well_track_reaches_section_top": bool(
+            float(display_track["TIME"].min())
+            <= float(times[0]) + 1.0e-6
+        ),
+    }
+    display_track_summary = {
+        "csv": config.get("display_well_track_csv"),
+        "time_range_ms": [
+            float(display_track["TIME"].min()),
+            float(display_track["TIME"].max()),
+        ],
+        "sample_count": int(len(display_track)),
+        "reaches_section_top": bool(
+            float(display_track["TIME"].min())
+            <= float(times[0]) + 1.0e-6
+        ),
     }
     summary = {
         "status": "pass" if all(checks.values()) else "fail",
@@ -1021,7 +1117,22 @@ def main() -> int:
             "imaging_log_linewidth": 2.5,
         },
         "background": "OBN地震波形+正振幅变面积",
+        "display_track": display_track_summary,
         "imaging_log": imaging_log_summary,
+        "legacy_medium_large_transplant": {
+            "enabled": bool(legacy_medium_large is not None),
+            "source_csv": (
+                str(resolve_path(config["legacy_medium_large_intersections_csv"]))
+                if config.get("legacy_medium_large_intersections_csv")
+                else None
+            ),
+            "line_count": (
+                int(len(legacy_medium_large))
+                if legacy_medium_large is not None
+                else 0
+            ),
+            "mode": "additive_section_trace_overlay",
+        },
         "visible_filter": {
             "min_apparent_dip_deg": float(config.get("min_visible_apparent_dip_deg", 30.0)),
             "rule": "all rendered DFN and original-fault segments below threshold are suppressed",

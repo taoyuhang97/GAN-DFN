@@ -24,8 +24,10 @@
   "step3_imaging_well_name": "车页1导眼",
   "step3_imaging_group_csvs": [
     "/home/tyh/projects/petroleum/code/GAN-DFN/优化阶段二/正式主线/step3_imaging_supervision_samples/output/formal_rebuild/groups/车页1导眼_沙三段.csv",
-    "/home/tyh/projects/petroleum/code/GAN-DFN/优化阶段二/正式主线/step3_imaging_supervision_samples/output/formal_rebuild/groups/车页1导眼_沙四段.csv"
+    "/home/tyh/projects/petroleum/code/GAN-DFN/优化阶段二/正式主线/step3_imaging_supervision_samples/output/formal_rebuild/groups/车页1导眼_沙四段.csv",
+    "/home/tyh/projects/petroleum/code/GAN-DFN/优化阶段二/正式主线/step3_imaging_supervision_samples/output/formal_rebuild/groups/车151HF_沙三段.csv"
   ],
+  "imaging_control_priority_mode": "well_layer",
   "replace_step4_inside_step3_imaging_windows": true,
   "step3_imaging_window_time_padding_ms": 1.0,
   "enable_step4_event_aggregation": true,
@@ -67,11 +69,17 @@
     "dip_jitter_deg": 6.0
   },
   "enable_imaging_point_match_calibration": true,
+  "imaging_match_keep_all_valid": true,
+  "imaging_geometry_match_ratio_min": 0.95,
   "imaging_match_ratio_min": 0.85,
   "imaging_match_ratio_max": 0.9,
   "imaging_match_ratio_target": 0.9,
   "imaging_match_min_orientation_histogram_overlap": 0.75,
   "enable_radial_density_compensation": true,
+  "density_compensation_exclude_wells": [
+    "车页1导眼",
+    "车151HF"
+  ],
   "density_compensation_bands_m": [
     [
       0.0,
@@ -99,6 +107,111 @@
   "density_compensation_confidence": 0.45,
   "density_compensation_max_patches_per_ring_bin": 1000,
   "density_compensation_max_total_patches": 5000,
+  "seismic_guided_densification": {
+    "enabled": true,
+    "control_well_names": [
+      "车页1导眼",
+      "车151HF"
+    ],
+    "control_sources": [
+      "step3_imaging_gt"
+    ],
+    "trace_mapping_npz": "/home/tyh/projects/petroleum/code/GAN-DFN/优化阶段二/正式主线/output/formal_mine_multiscale_flow_v1/step6_base_density/trace_mapping.npz",
+    "volume_paths": {
+      "AntTrack": "/data/shared/project-oil/wx数据/砂砾岩/补充材料-20260623/车西_T4-T7/车西-蚂蚁体T4-T7.sgy",
+      "Coherence": "/data/shared/project-oil/wx数据/砂砾岩/补充材料-20260623/车西_T4-T7/车西-相干体T4-T7.sgy",
+      "CurvatureMax": "/data/shared/project-oil/wx数据/砂砾岩/补充材料-20260623/车西-最大曲率T4-T7.sgy"
+    },
+    "attribute_rules": {
+      "AntTrack": {
+        "min": -10.0,
+        "max": 10.0
+      },
+      "Coherence": {
+        "min": 0.0,
+        "max": 1000.0
+      },
+      "CurvatureMax": {
+        "min": -10.0,
+        "max": 10.0
+      }
+    },
+    "attribute_weights": {
+      "AntTrack": 0.4,
+      "Coherence": 0.4,
+      "CurvatureMax": 0.2
+    },
+    "attribute_normalization_floor": {
+      "AntTrack": 0.2,
+      "Coherence": 10.0,
+      "CurvatureMax": 0.01
+    },
+    "reference_time_radius_ms": 40.0,
+    "reference_max_controls": 50,
+    "radial_bands_m": [
+      [
+        0.0,
+        50.0
+      ],
+      [
+        50.0,
+        100.0
+      ],
+      [
+        100.0,
+        200.0
+      ],
+      [
+        200.0,
+        350.0
+      ],
+      [
+        350.0,
+        500.0
+      ]
+    ],
+    "scale_cycle": [
+      "small"
+    ],
+    "template_scales": [
+      "small"
+    ],
+    "template_xy_radius_m": 350.0,
+    "template_time_radius_ms": 40.0,
+    "max_local_templates_per_scale": 20,
+    "minimum_template_dip_deg": 35.0,
+    "center_time_offsets_ms": [
+      -50.0,
+      -35.0,
+      -20.0,
+      -10.0,
+      10.0,
+      20.0,
+      35.0,
+      50.0
+    ],
+    "minimum_abs_time_offset_ms": 4.0,
+    "minimum_3d_separation_m": 15.0,
+    "minimum_radius_m": 10.0,
+    "minimum_similarity": 0.1,
+    "patch_size_multiplier": 0.9,
+    "patch_height_multiplier": 0.9,
+    "large_fracture_influence": {
+      "enabled": true,
+      "xy_radius_m": 300.0,
+      "time_radius_ms": 100.0,
+      "score_weight": 0.35,
+      "orientation_max_weight": 0.35
+    },
+    "continuous_influence_decay": {
+      "radial_scale_m": 180.0,
+      "radial_power": 1.6,
+      "time_scale_ms": 20.0,
+      "time_power": 1.5,
+      "minimum_weight": 0.02
+    },
+    "max_total_patches": 600
+  },
   "initial_dfn_vtk": "/home/tyh/projects/petroleum/code/GAN-DFN/优化阶段二/正式主线/output/formal_mine_multiscale_flow_v1_seg1/step7d_fused_medium_count36000_v1/fused_multiscale_dfn_raw_time.vtk",
   "original_fault_manifest_csv": "/home/tyh/projects/petroleum/code/GAN-DFN/优化阶段二/正式主线/output/formal_mine_multiscale_flow_v1_seg1/step7c_large_fault/original_fault_unit_manifest.csv",
   "enable_imaging_well_region_correction": true,

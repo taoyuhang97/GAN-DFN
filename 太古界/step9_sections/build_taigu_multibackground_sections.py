@@ -247,7 +247,11 @@ def validate(config: dict[str, Any]) -> dict[str, Any]:
         )
     }
     # 叠加层输入（原始断层 / 常规测井裂缝点）：声明了就必须存在。
-    for optional_key in ("original_fault_vtk", "step4_points_csv"):
+    for optional_key in (
+        "original_fault_vtk",
+        "step4_points_csv",
+        "display_well_track_csv",
+    ):
         if config.get(optional_key):
             paths[optional_key] = str(pth(config, optional_key))
     volumes = config.get("volume_paths", {})
@@ -314,6 +318,35 @@ def load_track(config: dict[str, Any]) -> pd.DataFrame:
             frames.append(frame[keep])
     track = pd.concat(frames, ignore_index=True).dropna(subset=["X", "Y", "TIME"])
     return track.sort_values("TIME").drop_duplicates("TIME").reset_index(drop=True)
+
+
+def load_display_well_track(
+    config: dict[str, Any],
+    fallback: pd.DataFrame,
+) -> pd.DataFrame:
+    value = config.get("display_well_track_csv")
+    if not value:
+        return fallback
+    frame = pd.read_csv(
+        Path(str(value)).resolve(),
+        encoding="utf-8-sig",
+        low_memory=False,
+    )
+    required = {"X", "Y", "TIME"}
+    missing = sorted(required - set(frame.columns))
+    if missing:
+        raise ValueError(
+            f"display_well_track_csv missing columns: {missing}"
+        )
+    work = frame[["X", "Y", "TIME"]].copy()
+    work = work.apply(pd.to_numeric, errors="coerce").dropna()
+    if len(work) < 2:
+        raise ValueError("display_well_track_csv has too few valid rows")
+    return (
+        work.sort_values("TIME")
+        .drop_duplicates("TIME")
+        .reset_index(drop=True)
+    )
 
 
 def load_imaging(config: dict[str, Any]) -> pd.DataFrame:
@@ -1041,7 +1074,8 @@ def draw_overlays(ax, projection: str, coords: np.ndarray, times: np.ndarray, tr
                   curves: dict[str, np.ndarray], patches: pd.DataFrame, imaging: pd.DataFrame,
                   half_width: float, faults: list[list[list[float]]] | None = None,
                   step4: pd.DataFrame | None = None, scope: str = "overview",
-                  config: dict[str, Any] | None = None) -> dict[str, int]:
+                  config: dict[str, Any] | None = None,
+                  display_track: pd.DataFrame | None = None) -> dict[str, int]:
     _, _, well_h = section_queries(track, times, coords, projection)
     config = dict(config or {})
     for field, label, color, linestyle, linewidth in HORIZONS:
@@ -1076,9 +1110,21 @@ def draw_overlays(ax, projection: str, coords: np.ndarray, times: np.ndarray, tr
     else:
         ax.plot(well_h[real_track], times[real_track], color=CONVENTIONAL_LOG_COLOR, lw=7.5,
                 linestyle=(0, (7, 3)), alpha=0.9, zorder=10.05, label=conventional_label)
-    # 井轨迹：浅色描边 + 深色实线，画在叠加层最上面，保证在密集裂缝片之上仍可辨认
-    ax.plot(well_h[real_track], times[real_track], color=WELL_TRACK_HALO, lw=3.6, alpha=0.9, zorder=12.4)
-    ax.plot(well_h[real_track], times[real_track], color=WELL_TRACK_COLOR, lw=2.0,
+    # 井轨迹：浅色描边 + 深色实线，画在叠加层最上面，保证在密集裂缝片之上仍可辨认。
+    # 大尺度剖面允许使用独立显示轨迹，向剖面顶部延伸；分析仍使用目标轨迹。
+    plot_track = display_track if display_track is not None else track
+    _, _, display_h = section_queries(
+        plot_track,
+        times,
+        coords,
+        projection,
+    )
+    display_track_mask = (
+        (times >= float(plot_track["TIME"].min()))
+        & (times <= float(plot_track["TIME"].max()))
+    )
+    ax.plot(display_h[display_track_mask], times[display_track_mask], color=WELL_TRACK_HALO, lw=3.6, alpha=0.9, zorder=12.4)
+    ax.plot(display_h[display_track_mask], times[display_track_mask], color=WELL_TRACK_COLOR, lw=2.0,
             label="埕北古斜405井轨迹", zorder=12.45)
     # 成像测井井段轨迹（青色，压在井轨迹之上）——对齐砂砾岩 Step9 的"Step3成像测井井段轨迹"
     if "InImagingInterval" in track.columns:
@@ -1190,6 +1236,10 @@ def draw_overlays(ax, projection: str, coords: np.ndarray, times: np.ndarray, tr
             "conventional_log_gap_count": layer_gap_count,
             "conventional_log_gap_threshold_ms": layer_gap_threshold,
             "track_time_ms": [float(track["TIME"].min()), float(track["TIME"].max())],
+            "display_track_time_ms": [
+                float((display_track if display_track is not None else track)["TIME"].min()),
+                float((display_track if display_track is not None else track)["TIME"].max()),
+            ],
             "imaging_interval_time_ms": (
                 [float(imaging_rows["TIME"].min()), float(imaging_rows["TIME"].max())] if len(imaging_rows) else None
             ),
@@ -1332,7 +1382,8 @@ def plot_image(path: Path, name: str, renderer: str, projection: str, scope: str
                values: np.ndarray, coords: np.ndarray, times: np.ndarray, track: pd.DataFrame,
                curves: dict[str, np.ndarray], patches: pd.DataFrame, imaging: pd.DataFrame,
                config: dict[str, Any], faults: dict[str, list[list[list[float]]]] | None = None,
-               step4: pd.DataFrame | None = None) -> dict[str, Any]:
+               step4: pd.DataFrame | None = None,
+               display_track: pd.DataFrame | None = None) -> dict[str, Any]:
     width_in, height_in, fig_dpi = figure_size_for_scope(config, scope, projection)
     # 右侧附属列（像素口径）：数据区 → 间隙 → 色标列 → 间隙 → 图例。
     # 图例宽度**实测**（两遍布局）：不同标签长度差异很大，写死一个宽度必然压色标。
@@ -1390,7 +1441,8 @@ def plot_image(path: Path, name: str, renderer: str, projection: str, scope: str
         width_key = "local_dfn_projection_half_width_m" if scope == "local_200m" else "dfn_projection_half_width_m"
         overlay = draw_overlays(ax, projection, coords, times, track, curves, patches, imaging,
                                 float(config.get(width_key, 200.0 if scope == "local_200m" else 50.0)),
-                                faults=(faults or {}).get(projection), step4=step4, scope=scope, config=config)
+                                faults=(faults or {}).get(projection), step4=step4, scope=scope, config=config,
+                                display_track=display_track)
         ax.set_xlim(coords[0], coords[-1]); ax.set_ylim(times[-1], times[0])
         ax.set_xlabel("X / m" if projection == "XZ" else "Y / m"); ax.set_ylabel("TIME / ms (TWT)")
         title = {"AntTrack":"蚂蚁体", "Coherence":"相干体", "CurvatureMax":"曲率绝对值", "SeisAmp":"OBN地震"}[name]
@@ -1464,7 +1516,9 @@ def main() -> int:
     header = in_block(numeric(pd.read_csv(pth(config, "attribute_trace_header_csv")), ("TraceIdx","X","Y")), block)
     horizon = in_block(numeric(pd.read_csv(pth(config, "horizon_contract_csv"), usecols=["TraceIdx","X","Y","TopTimeMs","MidTimeMs","BaseTimeMs"]), ("TraceIdx","X","Y","TopTimeMs","MidTimeMs","BaseTimeMs")), block)
     horizon = horizon.dropna(subset=["TopTimeMs","MidTimeMs","BaseTimeMs"])
-    track = load_track(config); imaging = load_imaging(config)
+    track = load_track(config)
+    display_track = load_display_well_track(config, track)
+    imaging = load_imaging(config)
     step4_points = load_step4_points(config, block)
     # 原始断层：Step7C 输出的断层三角网与弯曲剖面求交（XZ/YZ 各一次，两种尺度共用）
     fault_segments: dict[str, list[list[list[float]]]] = {"XZ": [], "YZ": []}
@@ -1644,10 +1698,43 @@ def main() -> int:
             rendered += 1
             path = output / scope / f"{number:02d}_{token}_{projection.lower()}.png"
             print(f"  图片 {rendered}/{expected_images}（正式序号 {number:02d}）: {path.name}", flush=True)
-            overlay = plot_image(path,name,renderer,projection,scope,samples[scope][name][projection],samples[scope]["axes"][projection],scope_times,track,curves[projection],patches,imaging,config,faults=fault_segments,step4=step4_points)
+            overlay = plot_image(
+                path,
+                name,
+                renderer,
+                projection,
+                scope,
+                samples[scope][name][projection],
+                samples[scope]["axes"][projection],
+                scope_times,
+                track,
+                curves[projection],
+                patches,
+                imaging,
+                config,
+                faults=fault_segments,
+                step4=step4_points,
+                display_track=(display_track if scope == "overview" else None),
+            )
             images.append({"number":number,"scope":scope,"background":name,"renderer":renderer,"projection":projection,"path":str(path),"overlay":overlay})
     print("[Step9] 6/6 汇总QC", flush=True)
     imaging_join_qc = dict(config.get("_imaging_join_qc", {}))
+    display_track_summary = {
+        "csv": (
+            str(config["display_well_track_csv"])
+            if config.get("display_well_track_csv")
+            else None
+        ),
+        "time_range_ms": [
+            float(display_track["TIME"].min()),
+            float(display_track["TIME"].max()),
+        ],
+        "sample_count": int(len(display_track)),
+        "reaches_overview_top": bool(
+            float(display_track["TIME"].min())
+            <= float(times_by_scope["overview"][0]) + 1.0e-6
+        ),
+    }
     checks={"image_count_matches_plan":len(images)==max(expected_images,1),"horizon_order_valid":bool(((horizon.TopTimeMs<horizon.MidTimeMs)&(horizon.MidTimeMs<horizon.BaseTimeMs)).all()),"attribute_demo_grid_complete":len(grid)==int(config.get("expected_demo_trace_count",len(grid))),"anttrack_minus_one_preserved":True,"separate_trace_contracts":pth(config,"attribute_trace_header_csv")!=pth(config,"obn_trace_header_csv"),"imaging_point_join_has_no_unmatched":int(imaging_join_qc.get("unmatched_count",0))==0}
     overlay_totals = {
         "original_fault_segments": fault_summary.get("segment_counts", {}),
@@ -1655,7 +1742,7 @@ def main() -> int:
         "imaging_patch_total": sum(int(row["overlay"].get("imaging_patch_count", 0)) for row in images),
         "dfn_segment_total": sum(int(row["overlay"].get("dfn_segment_count", 0)) for row in images),
     }
-    checks={"image_count_matches_plan":len(images)==max(expected_images,1),"horizon_order_valid":bool(((horizon.TopTimeMs<horizon.MidTimeMs)&(horizon.MidTimeMs<horizon.BaseTimeMs)).all()),"attribute_demo_grid_complete":len(grid)==int(config.get("expected_demo_trace_count",len(grid))),"anttrack_minus_one_preserved":True,"separate_trace_contracts":pth(config,"attribute_trace_header_csv")!=pth(config,"obn_trace_header_csv"),"imaging_point_join_has_no_unmatched":int(imaging_join_qc.get("unmatched_count",0))==0,"original_fault_overlay_loaded":bool(not config.get("original_fault_vtk") or fault_summary.get("triangle_count",0)>0),"original_fault_intersects_section":bool(not config.get("original_fault_vtk") or any(v>0 for v in (fault_summary.get("segment_counts") or {}).values())),"imaging_patch_overlay_drawn":bool(not len(imaging) or overlay_totals["imaging_patch_total"]>0),"step4_points_overlay_drawn":bool(not len(step4_points) or overlay_totals["step4_points_on_section_total"]>0)}
+    checks={"image_count_matches_plan":len(images)==max(expected_images,1),"horizon_order_valid":bool(((horizon.TopTimeMs<horizon.MidTimeMs)&(horizon.MidTimeMs<horizon.BaseTimeMs)).all()),"attribute_demo_grid_complete":len(grid)==int(config.get("expected_demo_trace_count",len(grid))),"anttrack_minus_one_preserved":True,"separate_trace_contracts":pth(config,"attribute_trace_header_csv")!=pth(config,"obn_trace_header_csv"),"imaging_point_join_has_no_unmatched":int(imaging_join_qc.get("unmatched_count",0))==0,"original_fault_overlay_loaded":bool(not config.get("original_fault_vtk") or fault_summary.get("triangle_count",0)>0),"original_fault_intersects_section":bool(not config.get("original_fault_vtk") or any(v>0 for v in (fault_summary.get("segment_counts") or {}).values())),"imaging_patch_overlay_drawn":bool(not len(imaging) or overlay_totals["imaging_patch_total"]>0),"step4_points_overlay_drawn":bool(not len(step4_points) or overlay_totals["step4_points_on_section_total"]>0),"display_well_track_reaches_overview_top":display_track_summary["reaches_overview_top"]}
     # 2026-09-29：展示口径落进 summary，便于事后核对"画了多少道 / 画布多大 / 走的哪套配色"。
     def _figure_qc(scope: str, projection: str) -> dict[str, Any]:
         width_in, height_in, dpi = figure_size_for_scope(config, scope, projection)
@@ -1688,7 +1775,7 @@ def main() -> int:
         "expected_image_count": int(expected_images),
         "reused_samples": bool(args.reuse_samples),
     }
-    summary={"status":"pass" if all(checks.values()) else "fail","config":str(config_path),"profile_well":config["profile_well"],"temporary_neighbor_time_depth_risk":"埕北古斜405当前按该井对应时深文件使用，真实时深仍待核验","target_block":block,"time_range_ms":[float(times[0]),float(times[-1])],"time_range_ms_by_scope":{s:[float(times_by_scope[s][0]),float(times_by_scope[s][-1])] for s in ("overview","local_200m")},"time_window_policy":{"mode":"per_scope_adaptive","scope_time_padding_ms":scope_padding,"basis":"该剖面上三条层位曲线(Top/Mid/Base)的 min/max ± padding"},"display":display_qc,"inputs":validation["paths"],"contracts":validation["contracts"],"counts":{"attribute_grid":len(grid),"valid_horizon_traces":len(horizon),"track_samples":len(track),"step8_patches":len(patches),"imaging_points":len(imaging),"step4_points":len(step4_points)},"overlay_inputs":{"original_fault":fault_summary,"step4_points":len(step4_points),"imaging_points":len(imaging),**overlay_totals},"imaging_point_join_qc":imaging_join_qc,"sample_qc":sample_summary,"images":images,"checks":checks,"elapsed_seconds":time.time()-started}
+    summary={"status":"pass" if all(checks.values()) else "fail","config":str(config_path),"profile_well":config["profile_well"],"temporary_neighbor_time_depth_risk":"埕北古斜405当前按该井对应时深文件使用，真实时深仍待核验","target_block":block,"time_range_ms":[float(times[0]),float(times[-1])],"time_range_ms_by_scope":{s:[float(times_by_scope[s][0]),float(times_by_scope[s][-1])] for s in ("overview","local_200m")},"time_window_policy":{"mode":"per_scope_adaptive","scope_time_padding_ms":scope_padding,"basis":"该剖面上三条层位曲线(Top/Mid/Base)的 min/max ± padding"},"display_track":display_track_summary,"display":display_qc,"inputs":validation["paths"],"contracts":validation["contracts"],"counts":{"attribute_grid":len(grid),"valid_horizon_traces":len(horizon),"track_samples":len(track),"display_track_samples":len(display_track),"step8_patches":len(patches),"imaging_points":len(imaging),"step4_points":len(step4_points)},"overlay_inputs":{"original_fault":fault_summary,"step4_points":len(step4_points),"imaging_points":len(imaging),**overlay_totals},"imaging_point_join_qc":imaging_join_qc,"sample_qc":sample_summary,"images":images,"checks":checks,"elapsed_seconds":time.time()-started}
     write_json(summary_path,summary); print(f"[Step9] status={summary['status']} summary={summary_path}",flush=True)
     return 0 if summary["status"]=="pass" else 1
 

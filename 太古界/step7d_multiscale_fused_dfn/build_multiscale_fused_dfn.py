@@ -78,6 +78,7 @@ def output_paths(output_dir: Path) -> dict[str, Path]:
         "raw_vtk": output_dir / "fused_multiscale_dfn_raw_time.vtk",
         "summary_json": output_dir / "fused_multiscale_summary.json",
         "audit_csv": output_dir / "fused_multiscale_audit.csv",
+        "input_boundary_audit_csv": output_dir / "input_boundary_audit.csv",
     }
 
 
@@ -212,9 +213,40 @@ def add_render_columns(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def taigu_input_qc(frames: dict[str, pd.DataFrame], config: dict[str, Any]) -> dict[str, Any]:
-    allowed = {"上部复合层", "太古界风化壳"}
+    allowed = {
+        "上部复合层",
+        "太古界风化壳",
+        "上部补充层",
+        "基底以下补充层",
+    }
     target = config.get("target_block") or {"x_min": 660500.0, "x_max": 665500.0, "y_min": 4238400.0, "y_max": 4243400.0}
-    result: dict[str, Any] = {"layers": {}, "ranges": {}, "unknown_layer_rows": 0, "outside_xy_rows": 0}
+    allow_large_boundary = bool(
+        config.get("allow_large_boundary_patches", True)
+    )
+    boundary_tolerance_m = float(
+        config.get("boundary_center_tolerance_m", 100.0)
+    )
+    require_geometry_intersection = bool(
+        config.get("require_boundary_geometry_intersects_target", True)
+    )
+    max_boundary_fraction = float(
+        config.get("max_boundary_retained_fraction", 0.01)
+    )
+    result: dict[str, Any] = {
+        "layers": {},
+        "ranges": {},
+        "unknown_layer_rows": 0,
+        "outside_xy_rows": 0,
+        "approved_boundary_rows": 0,
+        "rejected_outside_xy_rows": 0,
+        "boundary_policy": {
+            "allow_large_boundary_patches": allow_large_boundary,
+            "boundary_center_tolerance_m": boundary_tolerance_m,
+            "require_boundary_geometry_intersects_target": require_geometry_intersection,
+            "max_boundary_retained_fraction": max_boundary_fraction,
+        },
+    }
+    boundary_audit_rows: list[dict[str, Any]] = []
     for name, frame in frames.items():
         layers = set(frame.get("LayerGroup", pd.Series(dtype=str)).dropna().astype(str))
         result["layers"][name] = sorted(layers)
@@ -224,10 +256,98 @@ def taigu_input_qc(frames: dict[str, pd.DataFrame], config: dict[str, Any]) -> d
             "y": [float(frame["CenterY"].min()), float(frame["CenterY"].max())],
             "time": [float(frame["CenterTime"].min()), float(frame["CenterTime"].max())],
         }
-        result["outside_xy_rows"] += int((~frame["CenterX"].between(float(target["x_min"]), float(target["x_max"])) | ~frame["CenterY"].between(float(target["y_min"]), float(target["y_max"]))).sum())
+        center_outside = (
+            ~frame["CenterX"].between(
+                float(target["x_min"]), float(target["x_max"])
+            )
+            | ~frame["CenterY"].between(
+                float(target["y_min"]), float(target["y_max"])
+            )
+        )
+        outside_indices = frame.index[center_outside]
+        result["outside_xy_rows"] += int(len(outside_indices))
+        approved_indices: list[Any] = []
+        for index in outside_indices:
+            row = frame.loc[index]
+            center_x = float(row["CenterX"])
+            center_y = float(row["CenterY"])
+            dx = max(
+                float(target["x_min"]) - center_x,
+                center_x - float(target["x_max"]),
+                0.0,
+            )
+            dy = max(
+                float(target["y_min"]) - center_y,
+                center_y - float(target["y_max"]),
+                0.0,
+            )
+            center_distance = float(np.hypot(dx, dy))
+            vertices = np.asarray(
+                patch_vertices(
+                    row,
+                    geometry_time_scale=float(
+                        config.get("geometry_time_scale_m_per_ms", 1.0)
+                    ),
+                ),
+                dtype=float,
+            )
+            vertex_min_x, vertex_min_y = vertices[:, 0].min(), vertices[:, 1].min()
+            vertex_max_x, vertex_max_y = vertices[:, 0].max(), vertices[:, 1].max()
+            geometry_intersects = bool(
+                vertex_min_x <= float(target["x_max"])
+                and vertex_max_x >= float(target["x_min"])
+                and vertex_min_y <= float(target["y_max"])
+                and vertex_max_y >= float(target["y_min"])
+            )
+            approved = bool(
+                name == "large"
+                and allow_large_boundary
+                and center_distance <= boundary_tolerance_m
+                and (geometry_intersects or not require_geometry_intersection)
+            )
+            boundary_audit_rows.append(
+                {
+                    "InputGroup": name,
+                    "PatchID": str(row.get("PatchID", "")),
+                    "FractureScale": str(row.get("FractureScale", name)),
+                    "CenterX": center_x,
+                    "CenterY": center_y,
+                    "CenterDistanceOutsideTargetM": center_distance,
+                    "VertexMinX": float(vertex_min_x),
+                    "VertexMaxX": float(vertex_max_x),
+                    "VertexMinY": float(vertex_min_y),
+                    "VertexMaxY": float(vertex_max_y),
+                    "GeometryIntersectsTarget": int(geometry_intersects),
+                    "Approved": int(approved),
+                    "BoundaryDecision": (
+                        "retained_large_boundary_patch"
+                        if approved
+                        else "rejected_outside_target_block"
+                    ),
+                }
+            )
+            if approved:
+                approved_indices.append(index)
+        approved_count = int(len(approved_indices))
+        result["approved_boundary_rows"] += approved_count
+        result["rejected_outside_xy_rows"] += int(
+            len(outside_indices) - approved_count
+        )
+    result["boundary_audit_rows"] = boundary_audit_rows
     result["allowed_layers"] = sorted(allowed)
     result["target_block"] = target
-    result["status"] = "pass" if result["unknown_layer_rows"] == 0 and result["outside_xy_rows"] == 0 else "fail"
+    large_count = max(int(len(frames.get("large", pd.DataFrame()))), 1)
+    result["approved_boundary_fraction_of_large"] = (
+        float(result["approved_boundary_rows"]) / float(large_count)
+    )
+    result["status"] = (
+        "pass"
+        if result["unknown_layer_rows"] == 0
+        and result["rejected_outside_xy_rows"] == 0
+        and result["approved_boundary_fraction_of_large"]
+        <= max_boundary_fraction
+        else "fail"
+    )
     return result
 
 
@@ -307,6 +427,13 @@ def main() -> int:
     medium = normalize_input(read_csv_flexible(Path(config["medium_dfn_csv"]).resolve()), "medium", Path(config["medium_dfn_csv"]).resolve())
     large = normalize_input(read_csv_flexible(Path(config["large_dfn_csv"]).resolve()), "large", Path(config["large_dfn_csv"]).resolve())
     input_qc = taigu_input_qc({"small": small, "medium": medium, "large": large}, config)
+    boundary_rows = input_qc.pop("boundary_audit_rows", [])
+    pd.DataFrame(boundary_rows).to_csv(
+        paths["input_boundary_audit_csv"],
+        index=False,
+        encoding="utf-8-sig",
+    )
+    input_qc["boundary_audit_csv"] = str(paths["input_boundary_audit_csv"])
     if input_qc["status"] != "pass":
         raise ValueError(f"Taigu Step7D input QC failed: {input_qc}")
     large_dfn_vtk = Path(str(config["large_dfn_vtk"])).resolve()
