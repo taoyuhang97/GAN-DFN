@@ -1392,6 +1392,8 @@ def main() -> int:
         "dfn_source": {
             "csv": str(dfn_patch_csv),
             "vtk": str(scan_args.input_vtk),
+            "vtk_role": "original_fault_surface_only",
+            "dfn_csv_role": "predicted_fracture_patches_for_fresh_section_traces",
             "is_step8_well_corrected": True,
             "patch_count": int(
                 len(dfn_patches)

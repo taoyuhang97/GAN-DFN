@@ -105,6 +105,12 @@ def dfn_time_extent_in_block(
         vertices = frame[available_z].to_numpy(dtype=float)
         vertex_finite = np.isfinite(vertices)
         z_values = vertices[vertex_finite]
+        vertex_conversion = "none"
+        if z_values.size and np.all(z_values < 0) and np.all(frame["CenterTime"].to_numpy(dtype=float) > 0):
+            z_values = -z_values
+            vertex_conversion = "negative_z_to_positive_twt"
+        elif z_values.size and np.any(z_values < 0) and np.any(z_values > 0):
+            raise ValueError("DFN vertex Z contains mixed signs")
         rows_without_vertices = ~vertex_finite.any(axis=1)
         if rows_without_vertices.any():
             fallback = frame.loc[rows_without_vertices]
@@ -124,6 +130,7 @@ def dfn_time_extent_in_block(
         else:
             extent_source = "DFN vertex Z"
     else:
+        vertex_conversion = "no_vertex_columns"
         if "HeightTimeMs" not in frame.columns:
             z_values = frame["CenterTime"].to_numpy(dtype=float)
         else:
@@ -164,6 +171,7 @@ def dfn_time_extent_in_block(
         "aligned_top_ms": aligned_top,
         "aligned_bottom_ms": aligned_bottom,
         "extent_source": extent_source,
+        "vertex_coordinate_conversion": vertex_conversion,
         "original_faults_included": False,
     }
     return aligned_top, aligned_bottom, summary
